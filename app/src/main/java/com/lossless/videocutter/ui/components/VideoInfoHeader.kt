@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -30,7 +32,8 @@ import com.lossless.videocutter.util.FormatUtils
 fun VideoInfoHeader(
     videoInfo: VideoInfo?,
     isLoading: Boolean,
-    onPickVideo: () -> Unit,
+    onPickFromGallery: () -> Unit,
+    onPickFromFiles: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -40,7 +43,7 @@ fun VideoInfoHeader(
             containerColor = MaterialTheme.colorScheme.surfaceVariant
         )
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(12.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -58,19 +61,32 @@ fun VideoInfoHeader(
                     if (videoInfo == null) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (isLoading) "正在读取视频元数据…" else "纯原生比特流复制 · 100% 离线 · 零重编码",
+                            text = if (isLoading) "正在读取视频元数据…" else "纯原生流复制 · 100% 离线 · 支持隐私空间",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
-                Button(
-                    onClick = onPickVideo,
-                    enabled = !isLoading,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier.padding(start = 12.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.padding(start = 8.dp)
                 ) {
-                    Text(text = if (videoInfo == null) "选择视频" else "更换视频")
+                    Button(
+                        onClick = onPickFromGallery,
+                        enabled = !isLoading,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(text = "相册", style = MaterialTheme.typography.labelLarge)
+                    }
+                    FilledTonalButton(
+                        onClick = onPickFromFiles,
+                        enabled = !isLoading,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(text = "文件", style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
 

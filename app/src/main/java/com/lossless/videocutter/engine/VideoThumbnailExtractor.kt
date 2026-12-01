@@ -80,4 +80,35 @@ object VideoThumbnailExtractor {
             runCatching { retriever.release() }
         }
     }
+
+    /**
+     * 抽取指定关键帧时间戳的单张封面预览图（用于「设置封面」所见即所得预览）。
+     */
+    suspend fun extractSingleFrame(
+        context: Context,
+        uri: Uri,
+        timeUs: Long
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                retriever.getScaledFrameAtTime(
+                    timeUs.coerceAtLeast(0L),
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    480,
+                    270
+                )
+            } else {
+                retriever.getFrameAtTime(
+                    timeUs.coerceAtLeast(0L),
+                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+                )
+            }
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
 }

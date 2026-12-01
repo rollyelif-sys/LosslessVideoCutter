@@ -2,6 +2,7 @@ package com.lossless.videocutter.ui.components
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,11 +32,14 @@ fun EditorToolBar(
     editedDurationMs: Long,
     deletedDurationMs: Long,
     estimatedOutputBytes: Long,
+    hasCover: Boolean,
+    isCapturingCover: Boolean,
     canSplit: Boolean,
     canDelete: Boolean,
     canExport: Boolean,
     onSplit: () -> Unit,
     onDelete: () -> Unit,
+    onCoverClick: () -> Unit,
     onExport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -49,7 +53,7 @@ fun EditorToolBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             if (hasVideo) {
                 // 实时预计输出统计栏
@@ -59,7 +63,7 @@ fun EditorToolBar(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "保留 $segmentCount 段 · 时长 ${FormatUtils.formatTimePrecise(editedDurationMs)}",
+                        text = "保留 $segmentCount 段 · ${FormatUtils.formatTimePrecise(editedDurationMs)}",
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -79,26 +83,27 @@ fun EditorToolBar(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // 核心大按钮：分割 & 删除（剪映风格）
+                // 核心大按钮：分割 · 删除 · 设置封面（剪映风格）
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilledTonalButton(
                         onClick = onSplit,
                         enabled = canSplit,
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp),
-                        shape = RoundedCornerShape(14.dp),
+                            .height(50.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = Color(0xFF1E293B),
                             contentColor = Color(0xFFFACC15)
                         )
                     ) {
                         Text(
-                            text = "]|[  分割",
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "]|[ 分割",
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -108,16 +113,41 @@ fun EditorToolBar(
                         enabled = canDelete,
                         modifier = Modifier
                             .weight(1f)
-                            .height(52.dp),
-                        shape = RoundedCornerShape(14.dp),
+                            .height(50.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = Color(0xFF3B151A),
                             contentColor = Color(0xFFF87171)
                         )
                     ) {
                         Text(
-                            text = "删除选中段",
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "删除段",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    FilledTonalButton(
+                        onClick = onCoverClick,
+                        enabled = !isCapturingCover,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (hasCover) Color(0xFF0C4A6E) else Color(0xFF1E293B),
+                            contentColor = if (hasCover) Color(0xFF38BDF8) else Color(0xFFE2E8F0)
+                        )
+                    ) {
+                        Text(
+                            text = when {
+                                isCapturingCover -> "截取中…"
+                                hasCover -> "已设封面"
+                                else -> "设封面"
+                            },
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -132,14 +162,15 @@ fun EditorToolBar(
                 enabled = canExport,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp),
+                    .height(48.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
-                val suffix = if (hasVideo && segmentCount > 0) "（无损合并 $segmentCount 段）" else ""
+                val coverTag = if (hasCover) " + 封面" else ""
+                val suffix = if (hasVideo && segmentCount > 0) "（合并 $segmentCount 段$coverTag）" else ""
                 Text(
                     text = "开始无损导出$suffix",
                     style = MaterialTheme.typography.titleMedium,

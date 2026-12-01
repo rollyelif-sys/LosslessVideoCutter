@@ -32,6 +32,7 @@ object MediaStoreExporter {
         context: Context,
         videoInfo: VideoInfo,
         segments: List<VideoSegment>,
+        coverKeyframeUs: Long? = null,
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ): ExportResult = withContext(Dispatchers.IO) {
         val normalized = LosslessVideoTrimmer.normalizeSegments(segments)
@@ -48,6 +49,7 @@ object MediaStoreExporter {
                 context = context,
                 videoInfo = videoInfo,
                 segments = normalized,
+                coverKeyframeUs = coverKeyframeUs,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
                 startClockMs = startClockMs,
@@ -58,6 +60,7 @@ object MediaStoreExporter {
                 context = context,
                 videoInfo = videoInfo,
                 segments = normalized,
+                coverKeyframeUs = coverKeyframeUs,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
                 startClockMs = startClockMs,
@@ -70,6 +73,7 @@ object MediaStoreExporter {
         context: Context,
         videoInfo: VideoInfo,
         segments: List<VideoSegment>,
+        coverKeyframeUs: Long?,
         outputFileName: String,
         displayPath: String,
         startClockMs: Long,
@@ -96,6 +100,7 @@ object MediaStoreExporter {
                     sourceUri = videoInfo.uri,
                     outputFd = pfd.fileDescriptor,
                     rawSegments = segments,
+                    coverKeyframeUs = coverKeyframeUs,
                     onProgress = onProgress
                 )
             } ?: throw IOException("无法获取输出文件写入句柄")
@@ -130,6 +135,7 @@ object MediaStoreExporter {
         context: Context,
         videoInfo: VideoInfo,
         segments: List<VideoSegment>,
+        coverKeyframeUs: Long?,
         outputFileName: String,
         displayPath: String,
         startClockMs: Long,
@@ -154,6 +160,7 @@ object MediaStoreExporter {
                     sourceUri = videoInfo.uri,
                     outputFd = pfd.fileDescriptor,
                     rawSegments = segments,
+                    coverKeyframeUs = coverKeyframeUs,
                     onProgress = onProgress
                 )
             }

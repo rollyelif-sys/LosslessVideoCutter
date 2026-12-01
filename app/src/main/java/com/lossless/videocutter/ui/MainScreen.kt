@@ -1,10 +1,12 @@
 package com.lossless.videocutter.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -12,7 +14,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,7 +32,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +54,7 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.lossless.videocutter.model.ExportState
+import com.lossless.videocutter.ui.components.CoverPreviewDialog
 import com.lossless.videocutter.ui.components.EditorToolBar
 import com.lossless.videocutter.ui.components.ExportStateDialog
 import com.lossless.videocutter.ui.components.FilmstripTimeline
@@ -60,11 +64,22 @@ import kotlinx.coroutines.delay
 
 @Composable
 fun MainScreen(
+    incomingVideoUri: Uri? = null,
+    onConsumeIncomingUri: () -> Unit = {},
     viewModel: MainViewModel = viewModel()
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsState()
+    var showCoverDialog by remember { mutableStateOf(false) }
+
+    // 接收从隐私系统相册 / 文件管理器直接「分享」或「打开方式」传入的视频
+    LaunchedEffect(incomingVideoUri) {
+        if (incomingVideoUri != null) {
+            viewModel.loadVideo(incomingVideoUri)
+            onConsumeIncomingUri()
+        }
+    }
 
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
@@ -167,6 +182,16 @@ fun MainScreen(
         }
     }
 
+    // 1. 隐私系统/系统相册选择器（Photo Picker，零权限直读当前用户空间相册）
+    val pickFromGalleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.loadVideo(uri)
+        }
+    }
+
+    // 2. 系统文件选择器（SAF，零权限读取当前用户空间任意目录）
     val openVideoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -199,6 +224,8 @@ fun MainScreen(
                 editedDurationMs = uiState.editedDurationMs,
                 deletedDurationMs = uiState.deletedDurationMs,
                 estimatedOutputBytes = uiState.estimatedOutputBytes,
+                hasCover = uiState.coverKeyframeUs != null,
+                isCapturingCover = uiState.isCapturingCover,
                 canSplit = uiState.canSplit,
                 canDelete = uiState.canDelete,
                 canExport = uiState.videoInfo != null &&
@@ -213,6 +240,14 @@ fun MainScreen(
                     val newSourcePos = viewModel.deleteSelectedSegment()
                     if (newSourcePos != null) {
                         exoPlayer.seekTo(newSourcePos)
+                    }
+                },
+                onCoverClick = {
+                    exoPlayer.pause()
+                    if (uiState.coverKeyframeUs == null) {
+                        viewModel.setCoverFromCurrentPlayhead()
+                    } else {
+                        showCoverDialog = true
                     }
                 },
                 onExport = {
@@ -230,11 +265,17 @@ fun MainScreen(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. 顶部视频信息栏 + 「选择视频」按钮
+            // 1. 顶部视频信息栏 + 「相册 / 文件」双入口（全面兼容隐私空间/系统分身）
             VideoInfoHeader(
                 videoInfo = uiState.videoInfo,
                 isLoading = uiState.isLoadingVideo || uiState.exportState is ExportState.Exporting,
-                onPickVideo = {
+                onPickFromGallery = {
+                    exoPlayer.pause()
+                    pickFromGalleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                    )
+                },
+                onPickFromFiles = {
                     exoPlayer.pause()
                     openVideoLauncher.launch(arrayOf("video/mp4", "video/*"))
                 }
@@ -426,6 +467,18 @@ fun MainScreen(
                 )
             }
         }
+    }
+
+    // 封面预览与管理弹窗
+    if (showCoverDialog) {
+        CoverPreviewDialog(
+            coverBitmap = uiState.coverPreviewBitmap,
+            coverKeyframeUs = uiState.coverKeyframeUs,
+            currentEditedTimeText = FormatUtils.formatTimePrecise(uiState.editedPositionMs),
+            onSetCurrentFrameAsCover = viewModel::setCoverFromCurrentPlayhead,
+            onClearCover = viewModel::clearCover,
+            onDismiss = { showCoverDialog = false }
+        )
     }
 
     // 导出进度弹窗 & 导出结果卡片

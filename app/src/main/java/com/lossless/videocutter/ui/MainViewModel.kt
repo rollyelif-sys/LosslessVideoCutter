@@ -6,6 +6,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.lossless.videocutter.engine.LosslessVideoTrimmer
 import com.lossless.videocutter.engine.MediaStoreExporter
 import com.lossless.videocutter.engine.VideoMetadataReader
 import com.lossless.videocutter.engine.VideoThumbnailExtractor
@@ -13,12 +14,14 @@ import com.lossless.videocutter.model.ExportState
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
 
 data class SegmentMapping(
@@ -39,6 +42,9 @@ data class MainUiState(
     val isMuted: Boolean = false,
     val dpPerSecond: Float = 24f,
     val thumbnails: List<Pair<Long, ImageBitmap>> = emptyList(),
+    val coverKeyframeUs: Long? = null,
+    val coverPreviewBitmap: ImageBitmap? = null,
+    val isCapturingCover: Boolean = false,
     val undoStack: List<List<VideoSegment>> = emptyList(),
     val redoStack: List<List<VideoSegment>> = emptyList(),
     val exportState: ExportState = ExportState.Idle,
@@ -154,6 +160,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isPlaying = false,
                         dpPerSecond = initialZoom,
                         thumbnails = emptyList(),
+                        coverKeyframeUs = null,
+                        coverPreviewBitmap = null,
+                        isCapturingCover = false,
                         undoStack = emptyList(),
                         redoStack = emptyList(),
                         exportState = ExportState.Idle
@@ -370,6 +379,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return newSourcePos
     }
 
+    /**
+     * 将当前播放头所在画面设为无损封面（自动吸附最近关键帧，所见即所得）。
+     */
+    fun setCoverFromCurrentPlayhead() {
+        val state = _uiState.value
+        val info = state.videoInfo ?: return
+        val mapping = state.mapEditedToSource(state.editedPositionMs) ?: return
+        val targetSourceMs = mapping.sourcePosMs
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCapturingCover = true) }
+            try {
+                val appCtx = getApplication<Application>()
+                val keyframeUs = withContext(Dispatchers.IO) {
+                    LosslessVideoTrimmer.findClosestKeyframeUs(appCtx, info.uri, targetSourceMs)
+                } ?: (targetSourceMs * 1000L)
+
+                val bmp = VideoThumbnailExtractor.extractSingleFrame(appCtx, info.uri, keyframeUs)
+                _uiState.update {
+                    if (it.videoInfo?.uri == info.uri) {
+                        it.copy(
+                            coverKeyframeUs = keyframeUs,
+                            coverPreviewBitmap = bmp?.asImageBitmap(),
+                            isCapturingCover = false,
+                            toastMessage = "已设为无损封面（导出时自动置首）"
+                        )
+                    } else {
+                        it.copy(isCapturingCover = false)
+                    }
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isCapturingCover = false,
+                        toastMessage = "设置封面失败：${e.localizedMessage ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearCover() {
+        _uiState.update {
+            it.copy(
+                coverKeyframeUs = null,
+                coverPreviewBitmap = null,
+                toastMessage = "已清除自定义封面（恢复默认首帧）"
+            )
+        }
+    }
+
     fun startExport() {
         val state = _uiState.value
         val info = state.videoInfo ?: return
@@ -394,7 +454,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val result = MediaStoreExporter.exportToGallery(
                     context = getApplication(),
                     videoInfo = info,
-                    segments = state.segments
+                    segments = state.segments,
+                    coverKeyframeUs = state.coverKeyframeUs
                 ) { progress, currentSeg, totalSeg ->
                     _uiState.update {
                         it.copy(

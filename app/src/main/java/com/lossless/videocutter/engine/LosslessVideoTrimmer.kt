@@ -119,13 +119,37 @@ object LosslessVideoTrimmer {
     }
 
     /**
+     * 查找距离 targetMs 最近的视频关键帧（I帧）精确时间戳（微秒），用于无损封面吸附与所见即所得预览。
+     */
+    fun findClosestKeyframeUs(context: Context, sourceUri: Uri, targetMs: Long): Long? {
+        var pfd: ParcelFileDescriptor? = null
+        var extractor: MediaExtractor? = null
+        return try {
+            pfd = context.contentResolver.openFileDescriptor(sourceUri, "r") ?: return null
+            extractor = MediaExtractor().apply { setDataSource(pfd.fileDescriptor) }
+            val primary = selectPrimaryVideoTrack(extractor) ?: return null
+            extractor.selectTrack(primary.first)
+            extractor.seekTo(targetMs.coerceAtLeast(0L) * 1000L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            val syncTime = extractor.sampleTime
+            if (syncTime >= 0L) syncTime else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { extractor?.release() }
+            runCatching { pfd?.close() }
+        }
+    }
+
+    /**
      * 将 sourceUri 中的多个保留片段无损拼接写入 outputFd。
+     * 若指定 coverKeyframeUs，则在时间轴 0ms 处纯流复制插入 1 帧原视频关键帧作为相册封面（零重编码、零 SPS/PPS 冲突）。
      */
     suspend fun trimAndConcat(
         context: Context,
         sourceUri: Uri,
         outputFd: FileDescriptor,
         rawSegments: List<VideoSegment>,
+        coverKeyframeUs: Long? = null,
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ) {
         val segments = normalizeSegments(rawSegments)
@@ -233,6 +257,27 @@ object LosslessVideoTrimmer {
             var completedTargetDurationUs = 0L
             var totalVideoSamplesWritten = 0
             var totalAudioSamplesWritten = 0
+
+            // 0. 若用户设置了自定义封面，纯流复制 1 个原视频关键帧置于 0ms（确保系统相册 100% 识别该帧为封面）
+            if (coverKeyframeUs != null && srcVideoTrackIndex != -1 && dstVideoTrackIndex != -1) {
+                videoExtractor.seekTo(coverKeyframeUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val syncTime = videoExtractor.sampleTime
+                val isSync = (videoExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                if (syncTime >= 0L && isSync) {
+                    val (coverSize, activeBuffer) = readSampleWithResize(videoExtractor, buffer)
+                    buffer = activeBuffer
+                    if (coverSize > 0) {
+                        bufferInfo.offset = 0
+                        bufferInfo.size = coverSize
+                        bufferInfo.presentationTimeUs = 0L
+                        bufferInfo.flags = MediaCodec.BUFFER_FLAG_KEY_FRAME
+                        muxer.writeSampleData(dstVideoTrackIndex, buffer, bufferInfo)
+                        totalVideoSamplesWritten++
+                        lastVideoMaxPtsUs = 0L
+                        timelineOffsetUs = videoFrameDurationUs
+                    }
+                }
+            }
 
             segments.forEachIndexed { index, segment ->
                 currentCoroutineContext().ensureActive()
