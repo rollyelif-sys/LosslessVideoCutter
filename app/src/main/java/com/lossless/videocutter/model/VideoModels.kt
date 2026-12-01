@@ -2,6 +2,9 @@ package com.lossless.videocutter.model
 
 import android.net.Uri
 
+/**
+ * 单个源视频的完整元数据与编解码参数（用于多视频无损合并兼容性校验）。
+ */
 data class VideoInfo(
     val uri: Uri,
     val displayName: String,
@@ -10,7 +13,11 @@ data class VideoInfo(
     val height: Int,
     val rotationDegrees: Int,
     val fileSizeBytes: Long,
-    val averageBitrateBps: Long
+    val averageBitrateBps: Long,
+    val videoMime: String? = null,
+    val audioMime: String? = null,
+    val audioSampleRate: Int = 0,
+    val audioChannelCount: Int = 0
 ) {
     val effectiveWidth: Int
         get() = if (rotationDegrees == 90 || rotationDegrees == 270) height else width
@@ -19,13 +26,33 @@ data class VideoInfo(
         get() = if (rotationDegrees == 90 || rotationDegrees == 270) width else height
 }
 
+/**
+ * 支持多视频来源的剪辑片段模型（时间单位统一使用微秒 Us，并提供毫秒便捷属性）。
+ */
 data class VideoSegment(
     val id: Long,
-    val startMs: Long,
-    val endMs: Long
+    val sourceUri: Uri,
+    val sourceName: String,
+    val startUs: Long,
+    val endUs: Long,
+    val sourceDurationUs: Long,
+    val sourceSizeBytes: Long
 ) {
+    val startMs: Long get() = startUs / 1000L
+    val endMs: Long get() = endUs / 1000L
+
+    val durationUs: Long
+        get() = (endUs - startUs).coerceAtLeast(0L)
+
     val durationMs: Long
-        get() = (endMs - startMs).coerceAtLeast(0L)
+        get() = durationUs / 1000L
+
+    val estimatedBytes: Long
+        get() {
+            if (sourceDurationUs <= 0L || sourceSizeBytes <= 0L) return 0L
+            val ratio = (durationUs.toDouble() / sourceDurationUs.toDouble()).coerceIn(0.0, 1.0)
+            return (sourceSizeBytes * ratio).toLong()
+        }
 }
 
 data class ExportResult(
@@ -35,7 +62,8 @@ data class ExportResult(
     val elapsedMs: Long,
     val outputSizeBytes: Long,
     val originalSizeBytes: Long,
-    val segmentCount: Int
+    val segmentCount: Int,
+    val sourceVideoCount: Int = 1
 )
 
 sealed interface ExportState {

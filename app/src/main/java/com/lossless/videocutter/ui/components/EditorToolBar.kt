@@ -36,9 +36,13 @@ fun EditorToolBar(
     isCapturingCover: Boolean,
     canSplit: Boolean,
     canDelete: Boolean,
+    canMoveLeft: Boolean,
+    canMoveRight: Boolean,
     canExport: Boolean,
     onSplit: () -> Unit,
     onDelete: () -> Unit,
+    onMoveLeft: () -> Unit,
+    onMoveRight: () -> Unit,
     onCoverClick: () -> Unit,
     onExport: () -> Unit,
     modifier: Modifier = Modifier
@@ -53,7 +57,7 @@ fun EditorToolBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             if (hasVideo) {
                 // 实时预计输出统计栏
@@ -81,21 +85,21 @@ fun EditorToolBar(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
-                // 核心大按钮：分割 · 删除 · 设置封面（剪映风格）
+                // 核心操作栏：分割 · 删除 · 前移/后移（多段时展示）· 设封面
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     FilledTonalButton(
                         onClick = onSplit,
                         enabled = canSplit,
                         modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
+                            .weight(1.15f)
+                            .height(48.dp),
                         shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = Color(0xFF1E293B),
                             contentColor = Color(0xFFFACC15)
@@ -103,7 +107,7 @@ fun EditorToolBar(
                     ) {
                         Text(
                             text = "]|[ 分割",
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -112,10 +116,10 @@ fun EditorToolBar(
                         onClick = onDelete,
                         enabled = canDelete,
                         modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
+                            .weight(1.05f)
+                            .height(48.dp),
                         shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = Color(0xFF3B151A),
                             contentColor = Color(0xFFF87171)
@@ -123,19 +127,61 @@ fun EditorToolBar(
                     ) {
                         Text(
                             text = "删除段",
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+
+                    if (segmentCount > 1) {
+                        FilledTonalButton(
+                            onClick = onMoveLeft,
+                            enabled = canMoveLeft,
+                            modifier = Modifier
+                                .weight(0.8f)
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 2.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF1E293B),
+                                contentColor = Color(0xFFE2E8F0)
+                            )
+                        ) {
+                            Text(
+                                text = "◀前移",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = onMoveRight,
+                            enabled = canMoveRight,
+                            modifier = Modifier
+                                .weight(0.8f)
+                                .height(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 2.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF1E293B),
+                                contentColor = Color(0xFFE2E8F0)
+                            )
+                        ) {
+                            Text(
+                                text = "后移▶",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
 
                     FilledTonalButton(
                         onClick = onCoverClick,
                         enabled = !isCapturingCover,
                         modifier = Modifier
-                            .weight(1f)
-                            .height(50.dp),
+                            .weight(1.05f)
+                            .height(48.dp),
                         shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 4.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = if (hasCover) Color(0xFF0C4A6E) else Color(0xFF1E293B),
                             contentColor = if (hasCover) Color(0xFF38BDF8) else Color(0xFFE2E8F0)
@@ -143,17 +189,17 @@ fun EditorToolBar(
                     ) {
                         Text(
                             text = when {
-                                isCapturingCover -> "截取中…"
+                                isCapturingCover -> "截取中"
                                 hasCover -> "已设封面"
                                 else -> "设封面"
                             },
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.Bold
                         )
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
             }
 
             // 底部常驻：一键无损导出

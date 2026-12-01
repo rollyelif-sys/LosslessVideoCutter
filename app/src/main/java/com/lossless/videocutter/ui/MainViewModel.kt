@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 data class SegmentMapping(
@@ -29,11 +30,12 @@ data class SegmentMapping(
     val segmentIndex: Int,
     val editedStartMs: Long,
     val editedEndMs: Long,
+    val offsetInSegmentMs: Long,
     val sourcePosMs: Long
 )
 
 data class MainUiState(
-    val videoInfo: VideoInfo? = null,
+    val videoSources: List<VideoInfo> = emptyList(),
     val isLoadingVideo: Boolean = false,
     val segments: List<VideoSegment> = emptyList(),
     val selectedSegmentId: Long? = null,
@@ -41,46 +43,59 @@ data class MainUiState(
     val isPlaying: Boolean = false,
     val isMuted: Boolean = false,
     val dpPerSecond: Float = 24f,
-    val thumbnails: List<Pair<Long, ImageBitmap>> = emptyList(),
+    val thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>> = emptyMap(),
+    val coverSourceUri: Uri? = null,
     val coverKeyframeUs: Long? = null,
     val coverPreviewBitmap: ImageBitmap? = null,
     val isCapturingCover: Boolean = false,
     val undoStack: List<List<VideoSegment>> = emptyList(),
     val redoStack: List<List<VideoSegment>> = emptyList(),
     val exportState: ExportState = ExportState.Idle,
+    val incompatibilityMessage: String? = null,
     val toastMessage: String? = null
 ) {
+    val primaryVideoInfo: VideoInfo?
+        get() = videoSources.firstOrNull()
+
+    val totalOriginalSizeBytes: Long
+        get() {
+            val activeUris = segments.map { it.sourceUri }.toSet()
+            return videoSources.filter { it.uri in activeUris }.sumOf { it.fileSizeBytes }
+        }
+
+    val totalOriginalDurationMs: Long
+        get() {
+            val activeUris = segments.map { it.sourceUri }.toSet()
+            return videoSources.filter { it.uri in activeUris }.sumOf { it.durationMs }
+        }
+
     val editedDurationMs: Long
         get() = segments.sumOf { it.durationMs }
 
     val estimatedOutputBytes: Long
-        get() {
-            val info = videoInfo ?: return 0L
-            if (info.durationMs <= 0L || info.fileSizeBytes <= 0L) return 0L
-            val ratio = (editedDurationMs.toDouble() / info.durationMs.toDouble()).coerceIn(0.0, 1.0)
-            return (info.fileSizeBytes * ratio).toLong()
-        }
+        get() = segments.sumOf { it.estimatedBytes }
 
     val deletedDurationMs: Long
-        get() {
-            val total = videoInfo?.durationMs ?: 0L
-            return (total - editedDurationMs).coerceAtLeast(0L)
-        }
+        get() = (totalOriginalDurationMs - editedDurationMs).coerceAtLeast(0L)
+
+    val selectedSegmentIndex: Int
+        get() = segments.indexOfFirst { it.id == selectedSegmentId }
 
     val canUndo: Boolean get() = undoStack.isNotEmpty()
     val canRedo: Boolean get() = redoStack.isNotEmpty()
-    val canDelete: Boolean get() = segments.size > 1 && (selectedSegmentId != null || segments.isNotEmpty())
+    val canDelete: Boolean get() = segments.size > 1 && selectedSegmentId != null
+    val canMoveLeft: Boolean get() = selectedSegmentIndex > 0
+    val canMoveRight: Boolean get() = selectedSegmentIndex >= 0 && selectedSegmentIndex < segments.lastIndex
 
     val canSplit: Boolean
         get() {
             val mapping = mapEditedToSource(editedPositionMs) ?: return false
             val seg = mapping.segment
-            return (mapping.sourcePosMs - seg.startMs >= 200L) && (seg.endMs - mapping.sourcePosMs >= 200L)
+            return (mapping.offsetInSegmentMs >= 200L) && (seg.durationMs - mapping.offsetInSegmentMs >= 200L)
         }
 
     /**
-     * 将剪辑后连续时间轴上的位置（editedMs）映射到原视频中对应的片段与源时间戳。
-     * 采用左闭右开区间 [acc, end)（最后一段闭合），确保分割切口处精准归属右侧新段，避免播放死循环。
+     * 将剪辑后连续时间轴上的位置（editedMs）映射到对应片段及片内偏移量（左闭右开，末段闭合）。
      */
     fun mapEditedToSource(editedMs: Long): SegmentMapping? {
         if (segments.isEmpty()) return null
@@ -96,6 +111,7 @@ data class MainUiState(
                     segmentIndex = idx,
                     editedStartMs = acc,
                     editedEndMs = end,
+                    offsetInSegmentMs = offsetInSeg,
                     sourcePosMs = seg.startMs + offsetInSeg
                 )
             }
@@ -110,26 +126,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
+    private val _isScrubbing = MutableStateFlow(false)
+    val isScrubbing: StateFlow<Boolean> = _isScrubbing.asStateFlow()
+
     private val segmentIdGenerator = AtomicLong(1L)
     private var loadVideoJob: Job? = null
-    private var thumbnailJob: Job? = null
+    private val thumbnailJobs = ConcurrentHashMap<Uri, Job>()
     private var exportJob: Job? = null
 
     private val zoomLevels = listOf(4f, 8f, 14f, 24f, 40f, 68f, 110f)
 
-    fun loadVideo(uri: Uri) {
+    fun setScrubbing(scrubbing: Boolean) {
+        _isScrubbing.value = scrubbing
+    }
+
+    /**
+     * 新建工程导入 1 个或多个视频（首个作为基准格式，后续视频自动校验无损合并兼容性）。
+     */
+    fun loadNewProjectVideos(uris: List<Uri>) {
+        if (uris.isEmpty()) return
         loadVideoJob?.cancel()
-        thumbnailJob?.cancel()
+        thumbnailJobs.values.forEach { it.cancel() }
+        thumbnailJobs.clear()
+
         loadVideoJob = viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isLoadingVideo = true,
-                    toastMessage = null
-                )
-            }
+            _uiState.update { it.copy(isLoadingVideo = true, toastMessage = null, incompatibilityMessage = null) }
             try {
-                val info = VideoMetadataReader.read(getApplication(), uri)
-                if (info.durationMs <= 0L) {
+                val app = getApplication<Application>()
+                val baseInfo = VideoMetadataReader.read(app, uris.first())
+                if (baseInfo.durationMs <= 0L) {
                     _uiState.update {
                         it.copy(
                             isLoadingVideo = false,
@@ -139,56 +164,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                // 默认整段视频作为第 1 段，用户直接在轨道上「分割」和「删除」中间不需要的部分
-                val initialSegment = VideoSegment(
-                    id = segmentIdGenerator.getAndIncrement(),
-                    startMs = 0L,
-                    endMs = info.durationMs
-                )
+                val acceptedSources = mutableListOf(baseInfo)
+                val newSegments = mutableListOf(createFullSegment(baseInfo))
+                val rejectedReasons = mutableListOf<String>()
+
+                for (i in 1 until uris.size) {
+                    val uri = uris[i]
+                    val candInfo = runCatching { VideoMetadataReader.read(app, uri) }.getOrNull()
+                    if (candInfo == null || candInfo.durationMs <= 0L) {
+                        rejectedReasons.add("• 无法读取视频元数据：$uri")
+                        continue
+                    }
+                    val check = VideoMetadataReader.checkLosslessMergeCompatibility(baseInfo, candInfo)
+                    if (!check.compatible) {
+                        rejectedReasons.add("• 《${candInfo.displayName}》：${check.reasonDetail}")
+                    } else {
+                        if (acceptedSources.none { it.uri == candInfo.uri }) {
+                            acceptedSources.add(candInfo)
+                        }
+                        newSegments.add(createFullSegment(candInfo))
+                    }
+                }
+
+                val totalDurMs = newSegments.sumOf { it.durationMs }
                 val initialZoom = when {
-                    info.durationMs >= 15 * 60_000L -> 8f
-                    info.durationMs >= 5 * 60_000L -> 14f
+                    totalDurMs >= 15 * 60_000L -> 8f
+                    totalDurMs >= 5 * 60_000L -> 14f
                     else -> 24f
+                }
+
+                val incompatMsg = if (rejectedReasons.isNotEmpty()) {
+                    "该视频编码或分辨率与当前视频不一致，无法无损合并：\n\n" + rejectedReasons.joinToString("\n")
+                } else {
+                    null
                 }
 
                 _uiState.update {
                     it.copy(
-                        videoInfo = info,
+                        videoSources = acceptedSources,
                         isLoadingVideo = false,
-                        segments = listOf(initialSegment),
-                        selectedSegmentId = initialSegment.id,
+                        segments = newSegments,
+                        selectedSegmentId = newSegments.first().id,
                         editedPositionMs = 0L,
                         isPlaying = false,
                         dpPerSecond = initialZoom,
-                        thumbnails = emptyList(),
+                        thumbnailsByUri = emptyMap(),
+                        coverSourceUri = null,
                         coverKeyframeUs = null,
                         coverPreviewBitmap = null,
                         isCapturingCover = false,
                         undoStack = emptyList(),
                         redoStack = emptyList(),
-                        exportState = ExportState.Idle
+                        exportState = ExportState.Idle,
+                        incompatibilityMessage = incompatMsg,
+                        toastMessage = if (newSegments.size > 1) "已导入 ${newSegments.size} 段视频" else null
                     )
                 }
 
-                // 后台异步抽取轻量级缩略图胶片条（按时长动态调整为 24~60 帧）
-                val thumbCount = (info.durationMs / 15_000L).toInt().coerceIn(24, 60)
-                thumbnailJob = viewModelScope.launch {
-                    VideoThumbnailExtractor.extractThumbnails(
-                        context = getApplication(),
-                        uri = uri,
-                        durationMs = info.durationMs,
-                        count = thumbCount
-                    ) { batch ->
-                        val imageBatch = batch.map { (ts, bmp) -> ts to bmp.asImageBitmap() }
-                        _uiState.update { state ->
-                            if (state.videoInfo?.uri == uri) {
-                                state.copy(thumbnails = imageBatch)
-                            } else {
-                                state
-                            }
-                        }
-                    }
-                }
+                acceptedSources.forEach { src -> startThumbnailExtraction(src) }
             } catch (_: CancellationException) {
                 // ignore
             } catch (e: Exception) {
@@ -200,6 +233,133 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /**
+     * 在现有工程末尾「+ 添加视频」无损合并：先用 MediaExtractor 严格校验编解码与分辨率兼容性。
+     */
+    fun appendVideosToTimeline(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val currentState = _uiState.value
+        val baseInfo = currentState.primaryVideoInfo
+        if (baseInfo == null || currentState.segments.isEmpty()) {
+            loadNewProjectVideos(uris)
+            return
+        }
+
+        loadVideoJob?.cancel()
+        loadVideoJob = viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingVideo = true, incompatibilityMessage = null) }
+            try {
+                val app = getApplication<Application>()
+                val newlyAcceptedSources = mutableListOf<VideoInfo>()
+                val appendedSegments = mutableListOf<VideoSegment>()
+                val rejectedReasons = mutableListOf<String>()
+
+                for (uri in uris) {
+                    val candInfo = runCatching { VideoMetadataReader.read(app, uri) }.getOrNull()
+                    if (candInfo == null || candInfo.durationMs <= 0L) {
+                        rejectedReasons.add("• 无法解析视频文件：$uri")
+                        continue
+                    }
+                    val check = VideoMetadataReader.checkLosslessMergeCompatibility(baseInfo, candInfo)
+                    if (!check.compatible) {
+                        rejectedReasons.add("• 《${candInfo.displayName}》：${check.reasonDetail}")
+                    } else {
+                        newlyAcceptedSources.add(candInfo)
+                        appendedSegments.add(createFullSegment(candInfo))
+                    }
+                }
+
+                val incompatMsg = if (rejectedReasons.isNotEmpty()) {
+                    "该视频编码或分辨率与当前视频不一致，无法无损合并：\n\n" + rejectedReasons.joinToString("\n")
+                } else {
+                    null
+                }
+
+                if (appendedSegments.isEmpty()) {
+                    _uiState.update {
+                        it.copy(
+                            isLoadingVideo = false,
+                            incompatibilityMessage = incompatMsg
+                        )
+                    }
+                    return@launch
+                }
+
+                _uiState.update { state ->
+                    val mergedSources = state.videoSources.toMutableList()
+                    for (src in newlyAcceptedSources) {
+                        if (mergedSources.none { it.uri == src.uri }) {
+                            mergedSources.add(src)
+                        }
+                    }
+                    val prevDuration = state.editedDurationMs
+                    val updatedSegments = state.segments + appendedSegments
+                    state.copy(
+                        videoSources = mergedSources,
+                        isLoadingVideo = false,
+                        segments = updatedSegments,
+                        selectedSegmentId = appendedSegments.first().id,
+                        editedPositionMs = prevDuration,
+                        undoStack = (state.undoStack + listOf(state.segments)).takeLast(30),
+                        redoStack = emptyList(),
+                        incompatibilityMessage = incompatMsg,
+                        toastMessage = "已追加 ${appendedSegments.size} 个视频片段到末尾"
+                    )
+                }
+
+                newlyAcceptedSources.forEach { src -> startThumbnailExtraction(src) }
+            } catch (_: CancellationException) {
+                // ignore
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isLoadingVideo = false,
+                        toastMessage = "添加视频失败：${e.localizedMessage ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun createFullSegment(info: VideoInfo): VideoSegment {
+        val durUs = info.durationMs * 1000L
+        return VideoSegment(
+            id = segmentIdGenerator.getAndIncrement(),
+            sourceUri = info.uri,
+            sourceName = info.displayName,
+            startUs = 0L,
+            endUs = durUs,
+            sourceDurationUs = durUs,
+            sourceSizeBytes = info.fileSizeBytes
+        )
+    }
+
+    private fun startThumbnailExtraction(info: VideoInfo) {
+        val uri = info.uri
+        if (_uiState.value.thumbnailsByUri.containsKey(uri) || thumbnailJobs.containsKey(uri)) return
+
+        val thumbCount = (info.durationMs / 15_000L).toInt().coerceIn(20, 48)
+        val job = viewModelScope.launch {
+            VideoThumbnailExtractor.extractThumbnails(
+                context = getApplication(),
+                uri = uri,
+                durationMs = info.durationMs,
+                count = thumbCount,
+                isScrubbingFlow = _isScrubbing
+            ) { batch ->
+                val imageBatch = batch.map { (ts, bmp) -> ts to bmp.asImageBitmap() }
+                _uiState.update { state ->
+                    if (state.videoSources.any { it.uri == uri }) {
+                        state.copy(thumbnailsByUri = state.thumbnailsByUri + (uri to imageBatch))
+                    } else {
+                        state
+                    }
+                }
+            }
+        }
+        thumbnailJobs[uri] = job
     }
 
     fun updateEditedPosition(editedMs: Long, syncSelectedToPlayhead: Boolean = false) {
@@ -226,9 +386,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 点击时间轴某一段：选中该段；若当前播放头不在该段内，则将播放头移至该段开头并返回源视频时间戳供预览联动。
+     * 点击轨道上某一段：选中该段；若当前指针不在该段内，返回 (segmentIndex, 0L) 供 ExoPlayer 联动跳转。
      */
-    fun selectSegment(segmentId: Long): Long? {
+    fun selectSegment(segmentId: Long): Pair<Int, Long>? {
         val state = _uiState.value
         val idx = state.segments.indexOfFirst { it.id == segmentId }
         if (idx < 0) return null
@@ -240,7 +400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val seg = state.segments[idx]
         val segEditedEnd = segEditedStart + seg.durationMs
         val isPlayheadInside = state.editedPositionMs >= segEditedStart &&
-            (state.editedPositionMs < segEditedEnd || idx == state.segments.lastIndex && state.editedPositionMs <= segEditedEnd)
+            (state.editedPositionMs < segEditedEnd || (idx == state.segments.lastIndex && state.editedPositionMs <= segEditedEnd))
 
         return if (isPlayheadInside) {
             _uiState.update { it.copy(selectedSegmentId = segmentId) }
@@ -252,8 +412,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     editedPositionMs = segEditedStart
                 )
             }
-            seg.startMs
+            idx to 0L
         }
+    }
+
+    /**
+     * 调整片段顺序：将当前选中片段向左前移一位。
+     */
+    fun moveSelectedSegmentLeft(): Pair<Int, Long>? {
+        val state = _uiState.value
+        val idx = state.selectedSegmentIndex
+        if (idx <= 0) return null
+
+        val reordered = state.segments.toMutableList().apply {
+            val tmp = this[idx - 1]
+            this[idx - 1] = this[idx]
+            this[idx] = tmp
+        }
+        var newEditedStart = 0L
+        for (i in 0 until (idx - 1)) newEditedStart += reordered[i].durationMs
+
+        _uiState.update {
+            it.copy(
+                segments = reordered,
+                editedPositionMs = newEditedStart,
+                undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
+                redoStack = emptyList(),
+                toastMessage = "已前移至第 $idx 段"
+            )
+        }
+        return (idx - 1) to 0L
+    }
+
+    /**
+     * 调整片段顺序：将当前选中片段向右后移一位。
+     */
+    fun moveSelectedSegmentRight(): Pair<Int, Long>? {
+        val state = _uiState.value
+        val idx = state.selectedSegmentIndex
+        if (idx < 0 || idx >= state.segments.lastIndex) return null
+
+        val reordered = state.segments.toMutableList().apply {
+            val tmp = this[idx + 1]
+            this[idx + 1] = this[idx]
+            this[idx] = tmp
+        }
+        var newEditedStart = 0L
+        for (i in 0 until (idx + 1)) newEditedStart += reordered[i].durationMs
+
+        _uiState.update {
+            it.copy(
+                segments = reordered,
+                editedPositionMs = newEditedStart,
+                undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
+                redoStack = emptyList(),
+                toastMessage = "已后移至第 ${idx + 2} 段"
+            )
+        }
+        return (idx + 1) to 0L
     }
 
     fun zoomIn() {
@@ -270,29 +486,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 在当前播放指针处「分割」视频片段（一分为二）。
-     */
     fun splitAtPlayhead() {
         val state = _uiState.value
         val mapping = state.mapEditedToSource(state.editedPositionMs) ?: return
         val target = mapping.segment
-        val splitSourceMs = mapping.sourcePosMs
+        val splitUs = target.startUs + mapping.offsetInSegmentMs * 1000L
 
-        if (splitSourceMs - target.startMs < 200L || target.endMs - splitSourceMs < 200L) {
+        if (splitUs - target.startUs < 200_000L || target.endUs - splitUs < 200_000L) {
             _uiState.update { it.copy(toastMessage = "指针太靠近片段边缘，请移动后再分割") }
             return
         }
 
-        val leftSeg = VideoSegment(
+        val leftSeg = target.copy(
             id = segmentIdGenerator.getAndIncrement(),
-            startMs = target.startMs,
-            endMs = splitSourceMs
+            endUs = splitUs
         )
-        val rightSeg = VideoSegment(
+        val rightSeg = target.copy(
             id = segmentIdGenerator.getAndIncrement(),
-            startMs = splitSourceMs,
-            endMs = target.endMs
+            startUs = splitUs
         )
 
         val newSegments = state.segments.toMutableList().apply {
@@ -312,10 +523,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /**
-     * 「删除」当前选中的片段，返回删除后新的原视频跳转时间戳（供 ExoPlayer 同步画面）。
-     */
-    fun deleteSelectedSegment(): Long? {
+    fun deleteSelectedSegment(): Pair<Int, Long>? {
         val state = _uiState.value
         if (state.segments.size <= 1) {
             _uiState.update { it.copy(toastMessage = "至少需要保留 1 个视频片段") }
@@ -329,7 +537,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val idx = state.segments.indexOfFirst { it.id == targetId }
         if (idx < 0) return null
 
-        // 计算被删除片段在剪辑时间轴上的起始位置，删除后指针停在切口处
         var editedStartOfDeleted = 0L
         for (i in 0 until idx) {
             editedStartOfDeleted += state.segments[i].durationMs
@@ -338,9 +545,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newSegments = state.segments.filterNot { it.id == targetId }
         val newEditedDuration = newSegments.sumOf { it.durationMs }
         val newEditedPos = editedStartOfDeleted.coerceIn(0L, newEditedDuration)
-        val nextSelectedId = newSegments.getOrNull(idx.coerceAtMost(newSegments.lastIndex))?.id
+        val nextIdx = idx.coerceAtMost(newSegments.lastIndex)
+        val nextSelectedId = newSegments.getOrNull(nextIdx)?.id
 
-        var newSourcePos: Long? = null
+        var seekTarget: Pair<Int, Long>? = null
         _uiState.update {
             val updated = it.copy(
                 segments = newSegments,
@@ -350,16 +558,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 redoStack = emptyList(),
                 toastMessage = "已删除该片段，剩余 ${newSegments.size} 段"
             )
-            newSourcePos = updated.mapEditedToSource(newEditedPos)?.sourcePosMs
+            updated.mapEditedToSource(newEditedPos)?.let { m ->
+                seekTarget = m.segmentIndex to m.offsetInSegmentMs
+            }
             updated
         }
-        return newSourcePos
+        return seekTarget
     }
 
-    /**
-     * 「撤销」上一步分割/删除操作，返回同步后的源视频时间戳。
-     */
-    fun undo(): Long? {
+    fun undo(): Pair<Int, Long>? {
         val state = _uiState.value
         if (state.undoStack.isEmpty()) return null
 
@@ -367,7 +574,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newEditedDuration = previousSegments.sumOf { it.durationMs }
         val clampedPos = state.editedPositionMs.coerceIn(0L, newEditedDuration)
 
-        var newSourcePos: Long? = null
+        var seekTarget: Pair<Int, Long>? = null
         _uiState.update {
             val temp = it.copy(
                 segments = previousSegments,
@@ -376,16 +583,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 redoStack = (it.redoStack + listOf(state.segments)).takeLast(30)
             )
             val mapping = temp.mapEditedToSource(clampedPos)
-            newSourcePos = mapping?.sourcePosMs
+            if (mapping != null) {
+                seekTarget = mapping.segmentIndex to mapping.offsetInSegmentMs
+            }
             temp.copy(selectedSegmentId = mapping?.segment?.id ?: previousSegments.firstOrNull()?.id)
         }
-        return newSourcePos
+        return seekTarget
     }
 
-    /**
-     * 「重做」已撤销的操作，返回同步后的源视频时间戳。
-     */
-    fun redo(): Long? {
+    fun redo(): Pair<Int, Long>? {
         val state = _uiState.value
         if (state.redoStack.isEmpty()) return null
 
@@ -393,7 +599,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newEditedDuration = nextSegments.sumOf { it.durationMs }
         val clampedPos = state.editedPositionMs.coerceIn(0L, newEditedDuration)
 
-        var newSourcePos: Long? = null
+        var seekTarget: Pair<Int, Long>? = null
         _uiState.update {
             val temp = it.copy(
                 segments = nextSegments,
@@ -402,19 +608,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 redoStack = it.redoStack.dropLast(1)
             )
             val mapping = temp.mapEditedToSource(clampedPos)
-            newSourcePos = mapping?.sourcePosMs
+            if (mapping != null) {
+                seekTarget = mapping.segmentIndex to mapping.offsetInSegmentMs
+            }
             temp.copy(selectedSegmentId = mapping?.segment?.id ?: nextSegments.firstOrNull()?.id)
         }
-        return newSourcePos
+        return seekTarget
     }
 
-    /**
-     * 将当前播放头所在画面设为无损封面（自动吸附最近关键帧，所见即所得）。
-     */
     fun setCoverFromCurrentPlayhead() {
         val state = _uiState.value
-        val info = state.videoInfo ?: return
         val mapping = state.mapEditedToSource(state.editedPositionMs) ?: return
+        val targetUri = mapping.segment.sourceUri
         val targetSourceMs = mapping.sourcePosMs
 
         viewModelScope.launch {
@@ -422,21 +627,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val appCtx = getApplication<Application>()
                 val keyframeUs = withContext(Dispatchers.IO) {
-                    LosslessVideoTrimmer.findClosestKeyframeUs(appCtx, info.uri, targetSourceMs)
+                    LosslessVideoTrimmer.findClosestKeyframeUs(appCtx, targetUri, targetSourceMs)
                 } ?: (targetSourceMs * 1000L)
 
-                val bmp = VideoThumbnailExtractor.extractSingleFrame(appCtx, info.uri, keyframeUs)
+                val bmp = VideoThumbnailExtractor.extractSingleFrame(appCtx, targetUri, keyframeUs)
                 _uiState.update {
-                    if (it.videoInfo?.uri == info.uri) {
-                        it.copy(
-                            coverKeyframeUs = keyframeUs,
-                            coverPreviewBitmap = bmp?.asImageBitmap(),
-                            isCapturingCover = false,
-                            toastMessage = "已设为无损封面（导出时自动置首）"
-                        )
-                    } else {
-                        it.copy(isCapturingCover = false)
-                    }
+                    it.copy(
+                        coverSourceUri = targetUri,
+                        coverKeyframeUs = keyframeUs,
+                        coverPreviewBitmap = bmp?.asImageBitmap(),
+                        isCapturingCover = false,
+                        toastMessage = "已设为无损封面（导出时自动置首）"
+                    )
                 }
             } catch (e: Exception) {
                 _uiState.update {
@@ -452,6 +654,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearCover() {
         _uiState.update {
             it.copy(
+                coverSourceUri = null,
                 coverKeyframeUs = null,
                 coverPreviewBitmap = null,
                 toastMessage = "已清除自定义封面（恢复默认首帧）"
@@ -461,29 +664,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun startExport() {
         val state = _uiState.value
-        val info = state.videoInfo ?: return
+        val primaryInfo = state.primaryVideoInfo ?: return
         if (state.segments.isEmpty()) {
             _uiState.update { it.copy(toastMessage = "没有可导出的视频片段") }
             return
         }
         if (state.exportState is ExportState.Exporting) return
 
-        val totalSegments = state.segments.size
+        val normalizedCount = LosslessVideoTrimmer.normalizeSegments(state.segments).size.coerceAtLeast(1)
+        val totalOrigBytes = state.totalOriginalSizeBytes
+
         exportJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     exportState = ExportState.Exporting(
                         progress = 0f,
                         currentSegment = 1,
-                        totalSegments = totalSegments
+                        totalSegments = normalizedCount
                     )
                 )
             }
             try {
                 val result = MediaStoreExporter.exportToGallery(
                     context = getApplication(),
-                    videoInfo = info,
+                    primaryVideoInfo = primaryInfo,
+                    totalOriginalSizeBytes = totalOrigBytes,
                     segments = state.segments,
+                    coverSourceUri = state.coverSourceUri,
                     coverKeyframeUs = state.coverKeyframeUs
                 ) { progress, currentSeg, totalSeg ->
                     _uiState.update {
@@ -510,7 +717,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update {
                     it.copy(
                         exportState = ExportState.Error(
-                            e.localizedMessage ?: "无损导出失败，请确认原视频为标准 MP4/H.264/HEVC 格式"
+                            e.localizedMessage ?: "无损导出失败，请确认视频为兼容的 MP4/H.264/HEVC 格式"
                         )
                     )
                 }
@@ -525,6 +732,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissExportDialog() {
         _uiState.update { it.copy(exportState = ExportState.Idle) }
+    }
+
+    fun dismissIncompatibilityDialog() {
+        _uiState.update { it.copy(incompatibilityMessage = null) }
     }
 
     fun consumeToast() {

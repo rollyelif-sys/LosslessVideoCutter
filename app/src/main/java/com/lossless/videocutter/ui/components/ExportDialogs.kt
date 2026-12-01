@@ -117,7 +117,14 @@ fun ExportStateDialog(
                             label = "最终大小",
                             value = "${FormatUtils.formatFileSizeMb(result.outputSizeBytes)}$reductionText"
                         )
-                        ResultRow(label = "合并段数", value = "共 ${result.segmentCount} 段无损拼接")
+                        ResultRow(
+                            label = "合并信息",
+                            value = if (result.sourceVideoCount > 1) {
+                                "${result.sourceVideoCount} 个源视频 · 共 ${result.segmentCount} 段无损拼接"
+                            } else {
+                                "共 ${result.segmentCount} 段无损拼接"
+                            }
+                        )
                         ResultRow(label = "保存路径", value = result.displayPath)
                         Text(
                             text = "已自动刷新系统相册，可在「相册 / 视频」中直接查看。",
@@ -286,6 +293,40 @@ fun CoverPreviewDialog(
                 ) {
                     Text(text = "关闭")
                 }
+            }
+        }
+    )
+}
+
+@Composable
+fun IncompatibilityAlertDialog(
+    message: String,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(18.dp),
+        title = {
+            Text(
+                text = "无法无损合并",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.error
+            )
+        },
+        text = {
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text(text = "知道了")
             }
         }
     )

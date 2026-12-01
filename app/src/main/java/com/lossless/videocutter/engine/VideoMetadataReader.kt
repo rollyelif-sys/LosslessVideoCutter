@@ -10,6 +10,11 @@ import com.lossless.videocutter.model.VideoInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+data class CompatibilityCheckResult(
+    val compatible: Boolean,
+    val reasonDetail: String? = null
+)
+
 object VideoMetadataReader {
 
     suspend fun read(context: Context, uri: Uri): VideoInfo = withContext(Dispatchers.IO) {
@@ -66,32 +71,51 @@ object VideoMetadataReader {
             runCatching { retriever.release() }
         }
 
-        // 若 MediaMetadataRetriever 未能获取分辨率/时长，回退到 MediaExtractor 读取轨道信息
-        if (durationMs <= 0L || width <= 0 || height <= 0) {
-            val extractor = MediaExtractor()
-            try {
-                context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-                    extractor.setDataSource(pfd.fileDescriptor)
-                    val primary = LosslessVideoTrimmer.selectPrimaryVideoTrack(extractor)
-                    if (primary != null) {
-                        val format = primary.second
-                        if (width <= 0 && format.containsKey(MediaFormat.KEY_WIDTH)) {
-                            width = format.getInteger(MediaFormat.KEY_WIDTH)
-                        }
-                        if (height <= 0 && format.containsKey(MediaFormat.KEY_HEIGHT)) {
-                            height = format.getInteger(MediaFormat.KEY_HEIGHT)
-                        }
-                        if (durationMs <= 0L && format.containsKey(MediaFormat.KEY_DURATION)) {
-                            durationMs = format.getLong(MediaFormat.KEY_DURATION) / 1000L
-                        }
-                        if (rotation == 0 && format.containsKey(MediaFormat.KEY_ROTATION)) {
-                            rotation = format.getInteger(MediaFormat.KEY_ROTATION)
-                        }
+        var videoMime: String? = null
+        var audioMime: String? = null
+        var audioSampleRate = 0
+        var audioChannelCount = 0
+
+        // 使用 MediaExtractor 读取精确的视频/音频轨道编解码格式参数（用于多视频无损合并兼容性校验）
+        val extractor = MediaExtractor()
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                extractor.setDataSource(pfd.fileDescriptor)
+                val primary = LosslessVideoTrimmer.selectPrimaryVideoTrack(extractor)
+                if (primary != null) {
+                    val vFormat = primary.second
+                    videoMime = vFormat.getString(MediaFormat.KEY_MIME)
+                    if (vFormat.containsKey(MediaFormat.KEY_WIDTH)) {
+                        width = vFormat.getInteger(MediaFormat.KEY_WIDTH)
+                    }
+                    if (vFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
+                        height = vFormat.getInteger(MediaFormat.KEY_HEIGHT)
+                    }
+                    if (durationMs <= 0L && vFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                        durationMs = vFormat.getLong(MediaFormat.KEY_DURATION) / 1000L
+                    }
+                    if (rotation == 0 && vFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+                        rotation = vFormat.getInteger(MediaFormat.KEY_ROTATION)
                     }
                 }
-            } finally {
-                runCatching { extractor.release() }
+
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("audio/")) {
+                        audioMime = mime
+                        if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            audioSampleRate = runCatching { format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(0)
+                        }
+                        if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            audioChannelCount = runCatching { format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(0)
+                        }
+                        break
+                    }
+                }
             }
+        } finally {
+            runCatching { extractor.release() }
         }
 
         val averageBitrateBps = when {
@@ -108,7 +132,56 @@ object VideoMetadataReader {
             height = height,
             rotationDegrees = rotation,
             fileSizeBytes = fileSizeBytes,
-            averageBitrateBps = averageBitrateBps
+            averageBitrateBps = averageBitrateBps,
+            videoMime = videoMime,
+            audioMime = audioMime,
+            audioSampleRate = audioSampleRate,
+            audioChannelCount = audioChannelCount
         )
+    }
+
+    /**
+     * 校验待追加的新视频与工程首个视频是否满足 MediaMuxer 物理无损流合并条件：
+     * - 视频轨：MIME 类型一致、编码宽高（及有效显示方向宽高）一致
+     * - 音频轨：若两者均含音轨，则音频 MIME 类型、采样率、声道数必须一致（若首视频无音轨而新视频有音轨，或反之不一致也提示）
+     */
+    fun checkLosslessMergeCompatibility(base: VideoInfo, candidate: VideoInfo): CompatibilityCheckResult {
+        if (base.videoMime != candidate.videoMime) {
+            return CompatibilityCheckResult(
+                compatible = false,
+                reasonDetail = "视频编码不同：当前为 ${base.videoMime ?: "无"}，待添加为 ${candidate.videoMime ?: "无"}"
+            )
+        }
+        if (base.width != candidate.width || base.height != candidate.height ||
+            base.effectiveWidth != candidate.effectiveWidth || base.effectiveHeight != candidate.effectiveHeight
+        ) {
+            return CompatibilityCheckResult(
+                compatible = false,
+                reasonDetail = "分辨率或方向不同：当前为 ${base.effectiveWidth}×${base.effectiveHeight}（原始 ${base.width}×${base.height}），" +
+                    "待添加为 ${candidate.effectiveWidth}×${candidate.effectiveHeight}（原始 ${candidate.width}×${candidate.height}）"
+            )
+        }
+
+        val baseHasAudio = !base.audioMime.isNullOrBlank()
+        val candHasAudio = !candidate.audioMime.isNullOrBlank()
+        if (baseHasAudio && candHasAudio) {
+            if (base.audioMime != candidate.audioMime ||
+                base.audioSampleRate != candidate.audioSampleRate ||
+                base.audioChannelCount != candidate.audioChannelCount
+            ) {
+                return CompatibilityCheckResult(
+                    compatible = false,
+                    reasonDetail = "音频参数不同：当前为 ${base.audioMime} ${base.audioSampleRate}Hz ${base.audioChannelCount}声道，" +
+                        "待添加为 ${candidate.audioMime} ${candidate.audioSampleRate}Hz ${candidate.audioChannelCount}声道"
+                )
+            }
+        } else if (!baseHasAudio && candHasAudio) {
+            return CompatibilityCheckResult(
+                compatible = false,
+                reasonDetail = "音轨不一致：首个视频无音轨，待添加视频包含音轨（${candidate.audioMime}）"
+            )
+        }
+
+        return CompatibilityCheckResult(compatible = true)
     }
 }

@@ -5,44 +5,76 @@ import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 /**
- * 轻量级异步缩略图抽取器，为时间轴胶片条提供视频帧预览。
- * 使用缩小的分辨率（160x90）与 OPTION_CLOSEST_SYNC 仅解关键帧，极速且内存占用 < 3MB。
+ * 单线程后台队列缩略图抽取器（Dispatchers.IO.limitedParallelism(1)）。
+ * - 使用 getScaledFrameAtTime(..., OPTION_CLOSEST_SYNC, 160, 90) + RGB_565 轻量解码并做内存缓存。
+ * - 当检测到用户正在拖动时间轴（isScrubbingFlow == true）时自动挂起暂缓抽帧，防止与 ExoPlayer 抢占硬件解码器。
  */
 object VideoThumbnailExtractor {
 
     private const val THUMB_WIDTH = 160
     private const val THUMB_HEIGHT = 90
-    private const val DEFAULT_THUMB_COUNT = 28
 
-    /**
-     * 按均匀时间间隔抽取缩略图，返回 (时间戳Ms -> Bitmap) 列表。
-     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val singleThreadExtractorDispatcher = Dispatchers.IO.limitedParallelism(1)
+
+    // 8MB 胶片条缩略图内存缓存（key = "uri@timeMs"）
+    private val filmstripCache = object : LruCache<String, Bitmap>(8 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return (value.allocationByteCount / 1024).coerceAtLeast(1)
+        }
+    }
+
     suspend fun extractThumbnails(
         context: Context,
         uri: Uri,
         durationMs: Long,
-        count: Int = DEFAULT_THUMB_COUNT,
+        count: Int,
+        isScrubbingFlow: StateFlow<Boolean>,
         onProgressBatch: (List<Pair<Long, Bitmap>>) -> Unit
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(singleThreadExtractorDispatcher) {
         if (durationMs <= 0L || count <= 0) return@withContext
 
-        val retriever = MediaMetadataRetriever()
+        val stepMs = (durationMs.toDouble() / count.toDouble()).coerceAtLeast(1.0)
         val result = mutableListOf<Pair<Long, Bitmap>>()
-        try {
-            retriever.setDataSource(context, uri)
-            val stepMs = (durationMs.toDouble() / count.toDouble()).coerceAtLeast(1.0)
+        var retriever: MediaMetadataRetriever? = null
 
+        try {
             for (i in 0 until count) {
                 currentCoroutineContext().ensureActive()
-                val timeMs = (i * stepMs).toLong().coerceIn(0L, (durationMs - 1L).coerceAtLeast(0L))
-                val timeUs = timeMs * 1000L
+                // 若用户正在拖动时间轴，立即挂起让出硬件解码器，松手后自动继续
+                if (isScrubbingFlow.value) {
+                    isScrubbingFlow.first { !it }
+                }
+                currentCoroutineContext().ensureActive()
 
+                val timeMs = (i * stepMs).toLong().coerceIn(0L, (durationMs - 1L).coerceAtLeast(0L))
+                val cacheKey = "$uri@$timeMs"
+                val cached = filmstripCache.get(cacheKey)
+                if (cached != null && !cached.isRecycled) {
+                    result.add(timeMs to cached)
+                    if (result.size % 4 == 0 || i == count - 1) {
+                        onProgressBatch(result.toList())
+                    }
+                    continue
+                }
+
+                if (retriever == null) {
+                    retriever = MediaMetadataRetriever().apply {
+                        setDataSource(context, uri)
+                    }
+                }
+
+                val timeUs = timeMs * 1000L
                 val bmp = runCatching {
                     val decoded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                         retriever.getScaledFrameAtTime(
@@ -61,8 +93,10 @@ object VideoThumbnailExtractor {
                             null
                         }
                     }
-                    // 转为 RGB_565 节省 50% 内存，支持长视频抽取最多 60 帧也仅占 ~1.6MB
-                    if (decoded != null && decoded.config != Bitmap.Config.RGB_565 && decoded.config != Bitmap.Config.HARDWARE) {
+                    if (decoded != null &&
+                        decoded.config != Bitmap.Config.RGB_565 &&
+                        decoded.config != Bitmap.Config.HARDWARE
+                    ) {
                         val compact = decoded.copy(Bitmap.Config.RGB_565, false)
                         if (compact != null) {
                             decoded.recycle()
@@ -76,8 +110,8 @@ object VideoThumbnailExtractor {
                 }.getOrNull()
 
                 if (bmp != null) {
+                    filmstripCache.put(cacheKey, bmp)
                     result.add(timeMs to bmp)
-                    // 每 4 帧推送一次，让时间轴立刻渐进显示缩略图
                     if (result.size % 4 == 0 || i == count - 1) {
                         onProgressBatch(result.toList())
                     }
@@ -89,18 +123,15 @@ object VideoThumbnailExtractor {
         } catch (_: Exception) {
             // 缩略图抽取失败不影响正常剪辑与导出
         } finally {
-            runCatching { retriever.release() }
+            runCatching { retriever?.release() }
         }
     }
 
-    /**
-     * 抽取指定关键帧时间戳的单张封面预览图（用于「设置封面」所见即所得预览）。
-     */
     suspend fun extractSingleFrame(
         context: Context,
         uri: Uri,
         timeUs: Long
-    ): Bitmap? = withContext(Dispatchers.IO) {
+    ): Bitmap? = withContext(singleThreadExtractorDispatcher) {
         val retriever = MediaMetadataRetriever()
         try {
             retriever.setDataSource(context, uri)

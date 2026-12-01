@@ -16,6 +16,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,9 +31,13 @@ import com.lossless.videocutter.util.FormatUtils
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun VideoInfoHeader(
-    videoInfo: VideoInfo?,
+    primaryVideo: VideoInfo?,
+    sourceCount: Int,
+    totalOriginalDurationMs: Long,
+    totalOriginalSizeBytes: Long,
     isLoading: Boolean,
-    onOpenLocalPicker: () -> Unit,
+    onOpenLocalPickerNew: () -> Unit,
+    onOpenLocalPickerAppend: () -> Unit,
     onPickFromSaf: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -50,64 +55,89 @@ fun VideoInfoHeader(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Column(modifier = Modifier.weight(1f)) {
+                    val title = when {
+                        primaryVideo == null -> "无损视频剪辑"
+                        sourceCount > 1 -> "多视频合并（$sourceCount 个源）· ${primaryVideo.displayName}"
+                        else -> primaryVideo.displayName
+                    }
                     Text(
-                        text = if (videoInfo != null) videoInfo.displayName else "无损视频剪辑",
-                        style = MaterialTheme.typography.titleMedium,
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                    if (videoInfo == null) {
+                    if (primaryVideo == null) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (isLoading) "正在读取视频元数据…" else "纯原生流复制 · 100% 离线 · 零重编码",
+                            text = if (isLoading) "正在读取视频元数据…" else "纯原生流复制 · 100% 离线 · 支持多视频合并",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
+
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.padding(start = 8.dp)
                 ) {
-                    Button(
-                        onClick = onOpenLocalPicker,
-                        enabled = !isLoading,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Text(text = if (videoInfo == null) "选择视频" else "更换视频", style = MaterialTheme.typography.labelLarge)
-                    }
-                    FilledTonalButton(
-                        onClick = onPickFromSaf,
-                        enabled = !isLoading,
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                    ) {
-                        Text(text = "文件", style = MaterialTheme.typography.labelLarge)
+                    if (primaryVideo != null) {
+                        Button(
+                            onClick = onOpenLocalPickerAppend,
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(text = "+ 添加视频", style = MaterialTheme.typography.labelMedium)
+                        }
+                        FilledTonalButton(
+                            onClick = onOpenLocalPickerNew,
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text(text = "重选", style = MaterialTheme.typography.labelMedium)
+                        }
+                    } else {
+                        Button(
+                            onClick = onOpenLocalPickerNew,
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(text = "选择视频", style = MaterialTheme.typography.labelLarge)
+                        }
+                        OutlinedButton(
+                            onClick = onPickFromSaf,
+                            enabled = !isLoading,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Text(text = "SAF", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }
 
-            if (videoInfo != null) {
-                Spacer(modifier = Modifier.height(10.dp))
+            if (primaryVideo != null) {
+                Spacer(modifier = Modifier.height(8.dp))
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    InfoBadge(label = "时长", value = FormatUtils.formatTimePrecise(videoInfo.durationMs))
-                    if (videoInfo.effectiveWidth > 0 && videoInfo.effectiveHeight > 0) {
+                    InfoBadge(label = "原总长", value = FormatUtils.formatTimePrecise(totalOriginalDurationMs))
+                    if (primaryVideo.effectiveWidth > 0 && primaryVideo.effectiveHeight > 0) {
                         InfoBadge(
                             label = "分辨率",
-                            value = "${videoInfo.effectiveWidth}×${videoInfo.effectiveHeight}"
+                            value = "${primaryVideo.effectiveWidth}×${primaryVideo.effectiveHeight}"
                         )
                     }
-                    InfoBadge(label = "原大小", value = FormatUtils.formatFileSizeMb(videoInfo.fileSizeBytes))
-                    if (videoInfo.averageBitrateBps > 0L) {
+                    InfoBadge(label = "原总大小", value = FormatUtils.formatFileSizeMb(totalOriginalSizeBytes))
+                    if (primaryVideo.averageBitrateBps > 0L) {
                         InfoBadge(
-                            label = "平均码率",
-                            value = FormatUtils.formatBitrateMbps(videoInfo.averageBitrateBps)
+                            label = "码率",
+                            value = FormatUtils.formatBitrateMbps(primaryVideo.averageBitrateBps)
                         )
                     }
                 }
@@ -123,7 +153,7 @@ private fun InfoBadge(label: String, value: String) {
         color = MaterialTheme.colorScheme.surface
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -134,7 +164,7 @@ private fun InfoBadge(label: String, value: String) {
             )
             Text(
                 text = value,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface
             )

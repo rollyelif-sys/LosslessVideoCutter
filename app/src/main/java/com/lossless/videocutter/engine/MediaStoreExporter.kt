@@ -17,12 +17,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlin.coroutines.resume
 import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.coroutines.resume
 
 object MediaStoreExporter {
 
@@ -30,8 +30,10 @@ object MediaStoreExporter {
 
     suspend fun exportToGallery(
         context: Context,
-        videoInfo: VideoInfo,
+        primaryVideoInfo: VideoInfo,
+        totalOriginalSizeBytes: Long,
         segments: List<VideoSegment>,
+        coverSourceUri: Uri? = null,
         coverKeyframeUs: Long? = null,
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ): ExportResult = withContext(Dispatchers.IO) {
@@ -40,15 +42,18 @@ object MediaStoreExporter {
             throw IllegalArgumentException("请先添加至少一个有效的保留片段")
         }
 
+        val sourceCount = normalized.map { it.sourceUri }.distinct().size
         val startClockMs = SystemClock.elapsedRealtime()
-        val outputFileName = buildOutputFileName(videoInfo.displayName)
+        val outputFileName = buildOutputFileName(primaryVideoInfo.displayName, sourceCount)
         val displayPath = "Movies/$OUTPUT_SUBFOLDER/$outputFileName"
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             exportWithMediaStoreApi29Plus(
                 context = context,
-                videoInfo = videoInfo,
+                totalOriginalSizeBytes = totalOriginalSizeBytes,
+                sourceCount = sourceCount,
                 segments = normalized,
+                coverSourceUri = coverSourceUri,
                 coverKeyframeUs = coverKeyframeUs,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
@@ -58,8 +63,10 @@ object MediaStoreExporter {
         } else {
             exportLegacyApi26To28(
                 context = context,
-                videoInfo = videoInfo,
+                totalOriginalSizeBytes = totalOriginalSizeBytes,
+                sourceCount = sourceCount,
                 segments = normalized,
+                coverSourceUri = coverSourceUri,
                 coverKeyframeUs = coverKeyframeUs,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
@@ -71,8 +78,10 @@ object MediaStoreExporter {
 
     private suspend fun exportWithMediaStoreApi29Plus(
         context: Context,
-        videoInfo: VideoInfo,
+        totalOriginalSizeBytes: Long,
+        sourceCount: Int,
         segments: List<VideoSegment>,
+        coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
         outputFileName: String,
         displayPath: String,
@@ -97,15 +106,14 @@ object MediaStoreExporter {
             resolver.openFileDescriptor(outputUri, "rw")?.use { pfd ->
                 LosslessVideoTrimmer.trimAndConcat(
                     context = context,
-                    sourceUri = videoInfo.uri,
                     outputFd = pfd.fileDescriptor,
                     rawSegments = segments,
+                    coverSourceUri = coverSourceUri,
                     coverKeyframeUs = coverKeyframeUs,
                     onProgress = onProgress
                 )
             } ?: throw IOException("无法获取输出文件写入句柄")
 
-            // 清除 IS_PENDING 标志，系统相册会立即自动索引并显示该视频
             val doneValues = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
             }
@@ -120,11 +128,11 @@ object MediaStoreExporter {
                 displayPath = displayPath,
                 elapsedMs = elapsedMs,
                 outputSizeBytes = outputSizeBytes,
-                originalSizeBytes = videoInfo.fileSizeBytes,
-                segmentCount = segments.size
+                originalSizeBytes = totalOriginalSizeBytes,
+                segmentCount = segments.size,
+                sourceVideoCount = sourceCount
             )
         } catch (t: Throwable) {
-            // 导出失败或取消时清理未完成的占位记录，防止相册出现损坏文件
             runCatching { resolver.delete(outputUri, null, null) }
             throw t
         }
@@ -133,8 +141,10 @@ object MediaStoreExporter {
     @Suppress("DEPRECATION")
     private suspend fun exportLegacyApi26To28(
         context: Context,
-        videoInfo: VideoInfo,
+        totalOriginalSizeBytes: Long,
+        sourceCount: Int,
         segments: List<VideoSegment>,
+        coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
         outputFileName: String,
         displayPath: String,
@@ -157,9 +167,9 @@ object MediaStoreExporter {
             ).use { pfd ->
                 LosslessVideoTrimmer.trimAndConcat(
                     context = context,
-                    sourceUri = videoInfo.uri,
                     outputFd = pfd.fileDescriptor,
                     rawSegments = segments,
+                    coverSourceUri = coverSourceUri,
                     coverKeyframeUs = coverKeyframeUs,
                     onProgress = onProgress
                 )
@@ -184,8 +194,9 @@ object MediaStoreExporter {
                 displayPath = displayPath,
                 elapsedMs = elapsedMs,
                 outputSizeBytes = outputFile.length(),
-                originalSizeBytes = videoInfo.fileSizeBytes,
-                segmentCount = segments.size
+                originalSizeBytes = totalOriginalSizeBytes,
+                segmentCount = segments.size,
+                sourceVideoCount = sourceCount
             )
         } catch (t: Throwable) {
             runCatching { if (outputFile.exists()) outputFile.delete() }
@@ -193,15 +204,16 @@ object MediaStoreExporter {
         }
     }
 
-    private fun buildOutputFileName(originalName: String): String {
+    private fun buildOutputFileName(originalName: String, sourceCount: Int): String {
         val baseName = originalName
             .substringBeforeLast('.')
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .trim()
             .ifEmpty { "视频" }
-            .take(40)
+            .take(36)
+        val tag = if (sourceCount > 1) "合并${sourceCount}段" else "无损剪辑"
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        return "${baseName}_无损剪辑_${timestamp}.mp4"
+        return "${baseName}_${tag}_${timestamp}.mp4"
     }
 
     private fun queryFileSize(context: Context, uri: Uri): Long {

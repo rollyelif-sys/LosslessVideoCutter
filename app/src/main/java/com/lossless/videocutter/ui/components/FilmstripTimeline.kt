@@ -1,5 +1,6 @@
 package com.lossless.videocutter.ui.components
 
+import android.net.Uri
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -15,8 +16,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -37,8 +40,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -49,18 +52,22 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlin.math.roundToInt
 
 private val PlayheadYellow = Color(0xFFFACC15)
+private const val SCRUB_SEEK_THROTTLE_MS = 70L // 60ms~80ms 拖动节流，避免解码队列堆积
 
 @Composable
 fun FilmstripTimeline(
     segments: List<VideoSegment>,
+    isMultiSource: Boolean,
     selectedSegmentId: Long?,
     editedDurationMs: Long,
     editedPositionMs: Long,
     dpPerSecond: Float,
-    thumbnails: List<Pair<Long, ImageBitmap>>,
+    thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>>,
     onSelectSegment: (Long) -> Unit,
+    onAppendVideoClick: () -> Unit,
+    onScrubStart: () -> Unit,
     onScrubPosition: (Long) -> Unit,
-    onScrubLiveSeek: (Long) -> Unit,
+    onScrubThrottledSeek: (Long) -> Unit,
     onScrubFinished: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -70,7 +77,10 @@ fun FilmstripTimeline(
     var wasUserScrolling by remember { mutableStateOf(false) }
     var lastLiveSeekClock by remember { mutableLongStateOf(0L) }
 
-    // 监听用户手动滑动时间轴，实时换算为剪辑后时间戳并节流刷新视频画面
+    // 监听用户手动滑动时间轴：
+    // - 开始拖动：立即通知切换 CLOSEST_SYNC 并挂起缩略图抽帧
+    // - 拖动过程：70ms 节流 seekTo，杜绝解码队列拥塞
+    // - 手指松开：执行最终一次精准 seek 并恢复 EXACT
     LaunchedEffect(scrollState, pxPerSecond, editedDurationMs) {
         snapshotFlow { scrollState.isScrollInProgress to scrollState.value }
             .distinctUntilChanged()
@@ -78,12 +88,15 @@ fun FilmstripTimeline(
                 val computedMs = ((scrollX / pxPerSecond) * 1000f).toLong()
                     .coerceIn(0L, editedDurationMs)
                 if (scrolling) {
-                    wasUserScrolling = true
+                    if (!wasUserScrolling) {
+                        wasUserScrolling = true
+                        onScrubStart()
+                    }
                     onScrubPosition(computedMs)
                     val now = android.os.SystemClock.elapsedRealtime()
-                    if (now - lastLiveSeekClock >= 110L) {
+                    if (now - lastLiveSeekClock >= SCRUB_SEEK_THROTTLE_MS) {
                         lastLiveSeekClock = now
-                        onScrubLiveSeek(computedMs)
+                        onScrubThrottledSeek(computedMs)
                     }
                 } else if (wasUserScrolling) {
                     wasUserScrolling = false
@@ -93,7 +106,7 @@ fun FilmstripTimeline(
             }
     }
 
-    // 播放中、缩放轨道或外部微调（-5秒/+5秒/删除/撤销）时，自动将轨道对齐到中心指针
+    // 播放中、缩放轨道或外部微调时，自动将轨道对齐到中心指针
     LaunchedEffect(editedPositionMs, pxPerSecond, scrollState.maxValue) {
         if (!scrollState.isScrollInProgress) {
             val targetScrollX = ((editedPositionMs / 1000f) * pxPerSecond).roundToInt()
@@ -138,7 +151,7 @@ fun FilmstripTimeline(
                 Spacer(modifier = Modifier.width(halfViewportWidth))
             }
 
-            // 2. 多段视频缩略图轨道（切口之间有清晰间隙，选中段高亮黄色边框）
+            // 2. 多段视频缩略图轨道 + 末尾「+」追加按钮（剪映同款）
             Row(
                 modifier = Modifier
                     .height(68.dp)
@@ -149,14 +162,16 @@ fun FilmstripTimeline(
 
                 segments.forEachIndexed { index, segment ->
                     val segWidthDp = ((segment.durationMs / 1000f) * dpPerSecond)
-                        .coerceAtLeast(18f).dp
+                        .coerceAtLeast(20f).dp
                     val isSelected = segment.id == selectedSegmentId
+                    val segThumbs = thumbnailsByUri[segment.sourceUri].orEmpty()
 
                     ClipThumbnailBlock(
                         segment = segment,
                         index = index,
+                        showSourceName = isMultiSource,
                         isSelected = isSelected,
-                        thumbnails = thumbnails,
+                        thumbnails = segThumbs,
                         onClick = { onSelectSegment(segment.id) },
                         modifier = Modifier
                             .width(segWidthDp)
@@ -165,11 +180,30 @@ fun FilmstripTimeline(
                     )
                 }
 
-                Spacer(modifier = Modifier.width(halfViewportWidth))
+                Spacer(modifier = Modifier.width(8.dp))
+
+                // 轨道末尾醒目的「+」添加视频按钮
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.White)
+                        .clickable(onClick = onAppendVideoClick),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "+",
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF0F172A)
+                    )
+                }
+
+                Spacer(modifier = Modifier.width((halfViewportWidth - 42.dp).coerceAtLeast(8.dp)))
             }
         }
 
-        // 3. 居中固定的黄色播放头指针（剪映风格）
+        // 3. 居中固定的黄色播放头指针
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
@@ -187,7 +221,6 @@ private fun TimeRulerStrip(
     dpPerSecond: Float,
     modifier: Modifier = Modifier
 ) {
-    // 根据缩放比例自动选择合适的刻度间隔（秒）
     val majorStepSec = when {
         dpPerSecond >= 60f -> 1
         dpPerSecond >= 28f -> 2
@@ -239,6 +272,7 @@ private fun TimeRulerStrip(
 private fun ClipThumbnailBlock(
     segment: VideoSegment,
     index: Int,
+    showSourceName: Boolean,
     isSelected: Boolean,
     thumbnails: List<Pair<Long, ImageBitmap>>,
     onClick: () -> Unit,
@@ -255,7 +289,6 @@ private fun ClipThumbnailBlock(
             .border(borderWidth, borderColor, shape)
             .clickable(onClick = onClick)
     ) {
-        // 异步加载完成的缩略图胶片条
         if (thumbnails.isNotEmpty()) {
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val tileWidthPx = (size.height * 16f / 9f).coerceAtLeast(36f)
@@ -281,21 +314,27 @@ private fun ClipThumbnailBlock(
             }
         }
 
-        // 左下角段号与时长浮标
+        val namePrefix = if (showSourceName) {
+            "${segment.sourceName.substringBeforeLast('.').take(6)} · "
+        } else {
+            ""
+        }
+
         Surface(
-            color = Color.Black.copy(alpha = 0.62f),
+            color = Color.Black.copy(alpha = 0.65f),
             shape = RoundedCornerShape(4.dp),
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(4.dp)
         ) {
             Text(
-                text = "#${index + 1} ${FormatUtils.formatDurationChinese(segment.durationMs)}",
+                text = "#${index + 1} $namePrefix${FormatUtils.formatDurationChinese(segment.durationMs)}",
                 style = MaterialTheme.typography.labelSmall,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = if (isSelected) PlayheadYellow else Color.White,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
             )
         }
