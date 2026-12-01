@@ -130,6 +130,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val isScrubbing: StateFlow<Boolean> = _isScrubbing.asStateFlow()
 
     private val segmentIdGenerator = AtomicLong(1L)
+    private val projectSessionGenerator = AtomicLong(1L)
+    private var currentProjectSessionId = 0L
     private var loadVideoJob: Job? = null
     private val thumbnailJobs = ConcurrentHashMap<Uri, Job>()
     private var exportJob: Job? = null
@@ -148,6 +150,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadVideoJob?.cancel()
         thumbnailJobs.values.forEach { it.cancel() }
         thumbnailJobs.clear()
+
+        val sessionId = projectSessionGenerator.getAndIncrement()
+        currentProjectSessionId = sessionId
 
         loadVideoJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingVideo = true, toastMessage = null, incompatibilityMessage = null) }
@@ -340,23 +345,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val uri = info.uri
         if (_uiState.value.thumbnailsByUri.containsKey(uri) || thumbnailJobs.containsKey(uri)) return
 
+        val sessionSnapshot = currentProjectSessionId
         val thumbCount = (info.durationMs / 15_000L).toInt().coerceIn(20, 48)
         val job = viewModelScope.launch {
-            VideoThumbnailExtractor.extractThumbnails(
-                context = getApplication(),
-                uri = uri,
-                durationMs = info.durationMs,
-                count = thumbCount,
-                isScrubbingFlow = _isScrubbing
-            ) { batch ->
-                val imageBatch = batch.map { (ts, bmp) -> ts to bmp.asImageBitmap() }
-                _uiState.update { state ->
-                    if (state.videoSources.any { it.uri == uri }) {
-                        state.copy(thumbnailsByUri = state.thumbnailsByUri + (uri to imageBatch))
-                    } else {
-                        state
+            try {
+                VideoThumbnailExtractor.extractThumbnails(
+                    context = getApplication(),
+                    uri = uri,
+                    durationMs = info.durationMs,
+                    count = thumbCount,
+                    isScrubbingFlow = _isScrubbing
+                ) { batch ->
+                    if (currentProjectSessionId != sessionSnapshot) return@extractThumbnails
+                    val imageBatch = batch.map { (ts, bmp) -> ts to bmp.asImageBitmap() }
+                    _uiState.update { state ->
+                        if (state.videoSources.any { it.uri == uri }) {
+                            state.copy(thumbnailsByUri = state.thumbnailsByUri + (uri to imageBatch))
+                        } else {
+                            state
+                        }
                     }
                 }
+            } finally {
+                thumbnailJobs.remove(uri)
             }
         }
         thumbnailJobs[uri] = job
@@ -547,23 +558,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newEditedPos = editedStartOfDeleted.coerceIn(0L, newEditedDuration)
         val nextIdx = idx.coerceAtMost(newSegments.lastIndex)
         val nextSelectedId = newSegments.getOrNull(nextIdx)?.id
+        val activeUris = newSegments.map { it.sourceUri }.toSet()
 
-        var seekTarget: Pair<Int, Long>? = null
         _uiState.update {
-            val updated = it.copy(
+            val keepCover = it.coverSourceUri == null || it.coverSourceUri in activeUris
+            it.copy(
                 segments = newSegments,
                 selectedSegmentId = nextSelectedId,
                 editedPositionMs = newEditedPos,
+                coverSourceUri = if (keepCover) it.coverSourceUri else null,
+                coverKeyframeUs = if (keepCover) it.coverKeyframeUs else null,
+                coverPreviewBitmap = if (keepCover) it.coverPreviewBitmap else null,
                 undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
                 redoStack = emptyList(),
                 toastMessage = "已删除该片段，剩余 ${newSegments.size} 段"
             )
-            updated.mapEditedToSource(newEditedPos)?.let { m ->
-                seekTarget = m.segmentIndex to m.offsetInSegmentMs
-            }
-            updated
         }
-        return seekTarget
+        return null
     }
 
     fun undo(): Pair<Int, Long>? {

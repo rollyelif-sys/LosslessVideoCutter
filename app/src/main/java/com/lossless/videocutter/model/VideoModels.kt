@@ -15,9 +15,11 @@ data class VideoInfo(
     val fileSizeBytes: Long,
     val averageBitrateBps: Long,
     val videoMime: String? = null,
+    val videoCsdFingerprint: String = "",
     val audioMime: String? = null,
     val audioSampleRate: Int = 0,
-    val audioChannelCount: Int = 0
+    val audioChannelCount: Int = 0,
+    val audioCsdFingerprint: String = ""
 ) {
     val effectiveWidth: Int
         get() = if (rotationDegrees == 90 || rotationDegrees == 270) height else width

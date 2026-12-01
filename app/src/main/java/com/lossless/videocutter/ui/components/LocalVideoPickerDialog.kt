@@ -584,6 +584,7 @@ fun LocalVideoPickerDialog(
                         val updated = hiddenFolderKeys + hideTarget.key
                         hiddenFolderKeys = updated
                         prefs.edit().putStringSet(KEY_HIDDEN_FOLDER_KEYS, updated).apply()
+                        selectedItems.removeAll { it.folderKey == hideTarget.key }
                         if (selectedFolderKey == hideTarget.key) {
                             saveSelectedFolder(null)
                         }

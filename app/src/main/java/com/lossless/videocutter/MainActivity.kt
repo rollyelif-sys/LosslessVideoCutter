@@ -20,7 +20,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        pendingIncomingUri = extractVideoUriFromIntent(intent)
+        if (savedInstanceState == null) {
+            pendingIncomingUri = extractVideoUriFromIntent(intent)
+        }
 
         setContent {
             LosslessCutterTheme {

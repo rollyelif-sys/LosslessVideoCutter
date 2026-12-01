@@ -1,6 +1,7 @@
 package com.lossless.videocutter.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,7 @@ import android.os.Build
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -24,6 +26,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
@@ -31,6 +35,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -132,8 +137,12 @@ fun MainScreen(
 
     var showCoverDialog by remember { mutableStateOf(false) }
     var showLocalPickerDialog by remember { mutableStateOf(false) }
+    var showExitConfirmDialog by remember { mutableStateOf(false) }
     var isAppendPickerMode by remember { mutableStateOf(false) }
     var permissionVersion by remember { mutableIntStateOf(0) }
+
+    val hasUnsavedEdits = uiState.primaryVideoInfo != null &&
+        (uiState.canUndo || uiState.segments.size > 1 || uiState.coverKeyframeUs != null)
 
     val initialAccess = remember { checkVideoReadAccess(context) }
     var hasVideoReadPermission by remember { mutableStateOf(initialAccess.first) }
@@ -152,6 +161,12 @@ fun MainScreen(
             repeatMode = Player.REPEAT_MODE_OFF
             setSeekParameters(SeekParameters.EXACT)
         }
+    }
+
+    // 防误触系统侧滑返回：有剪辑进度时二次确认，防止滑时间轴时误退丢失工程
+    BackHandler(enabled = hasUnsavedEdits) {
+        exoPlayer.pause()
+        showExitConfirmDialog = true
     }
 
     DisposableEffect(exoPlayer, lifecycleOwner) {
@@ -341,9 +356,7 @@ fun MainScreen(
                 },
                 onDelete = {
                     exoPlayer.pause()
-                    viewModel.deleteSelectedSegment()?.let { (idx, offsetMs) ->
-                        if (exoPlayer.mediaItemCount > idx) exoPlayer.seekTo(idx, offsetMs)
-                    }
+                    viewModel.deleteSelectedSegment()
                 },
                 onMoveLeft = {
                     exoPlayer.pause()
@@ -479,9 +492,7 @@ fun MainScreen(
                             enabled = uiState.canUndo,
                             onClick = {
                                 exoPlayer.pause()
-                                viewModel.undo()?.let { (idx, offsetMs) ->
-                                    if (exoPlayer.mediaItemCount > idx) exoPlayer.seekTo(idx, offsetMs)
-                                }
+                                viewModel.undo()
                             }
                         )
                         CompactActionBtn(
@@ -489,9 +500,7 @@ fun MainScreen(
                             enabled = uiState.canRedo,
                             onClick = {
                                 exoPlayer.pause()
-                                viewModel.redo()?.let { (idx, offsetMs) ->
-                                    if (exoPlayer.mediaItemCount > idx) exoPlayer.seekTo(idx, offsetMs)
-                                }
+                                viewModel.redo()
                             }
                         )
                     }
@@ -666,6 +675,34 @@ fun MainScreen(
             onSetCurrentFrameAsCover = viewModel::setCoverFromCurrentPlayhead,
             onClearCover = viewModel::clearCover,
             onDismiss = { showCoverDialog = false }
+        )
+    }
+
+    // 退出剪辑二次确认弹窗（防全屏手势侧滑误退）
+    if (showExitConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showExitConfirmDialog = false },
+            shape = RoundedCornerShape(18.dp),
+            title = { Text("退出当前剪辑？", fontWeight = FontWeight.Bold) },
+            text = { Text("当前有尚未导出的剪辑片段，直接退出将清空本次剪辑进度。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showExitConfirmDialog = false
+                        (context as? Activity)?.finish()
+                    }
+                ) {
+                    Text("确认退出", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                Button(
+                    onClick = { showExitConfirmDialog = false },
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("继续剪辑")
+                }
+            }
         )
     }
 
