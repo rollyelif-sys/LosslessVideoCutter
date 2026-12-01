@@ -14,7 +14,10 @@ import com.lossless.videocutter.model.ExportResult
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
@@ -155,16 +158,21 @@ object MediaStoreExporter {
                 )
             }
 
-            MediaScannerConnection.scanFile(
-                context,
-                arrayOf(outputFile.absolutePath),
-                arrayOf("video/mp4"),
-                null
-            )
+            val scannedUri = withTimeoutOrNull(3_000L) {
+                suspendCancellableCoroutine<Uri?> { cont ->
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(outputFile.absolutePath),
+                        arrayOf("video/mp4")
+                    ) { _, uri ->
+                        if (cont.isActive) cont.resume(uri)
+                    }
+                }
+            }
 
             val elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L)
             return ExportResult(
-                outputUri = Uri.fromFile(outputFile),
+                outputUri = scannedUri ?: Uri.fromFile(outputFile),
                 displayName = outputFileName,
                 displayPath = displayPath,
                 elapsedMs = elapsedMs,

@@ -114,7 +114,7 @@ fun SegmentControlSection(
                     .height(48.dp),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                val rangeHint = if (canAdd && draftStartMs != null && draftEndMs != null) {
+                val rangeHint = if (draftStartMs != null && draftEndMs != null && draftEndMs > draftStartMs) {
                     "（${FormatUtils.formatDurationChinese(draftEndMs - draftStartMs)}）"
                 } else {
                     ""

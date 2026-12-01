@@ -72,23 +72,20 @@ object VideoMetadataReader {
             try {
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
                     extractor.setDataSource(pfd.fileDescriptor)
-                    for (i in 0 until extractor.trackCount) {
-                        val format = extractor.getTrackFormat(i)
-                        val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
-                        if (mime.startsWith("video/")) {
-                            if (width <= 0 && format.containsKey(MediaFormat.KEY_WIDTH)) {
-                                width = format.getInteger(MediaFormat.KEY_WIDTH)
-                            }
-                            if (height <= 0 && format.containsKey(MediaFormat.KEY_HEIGHT)) {
-                                height = format.getInteger(MediaFormat.KEY_HEIGHT)
-                            }
-                            if (durationMs <= 0L && format.containsKey(MediaFormat.KEY_DURATION)) {
-                                durationMs = format.getLong(MediaFormat.KEY_DURATION) / 1000L
-                            }
-                            if (rotation == 0 && format.containsKey(MediaFormat.KEY_ROTATION)) {
-                                rotation = format.getInteger(MediaFormat.KEY_ROTATION)
-                            }
-                            break
+                    val primary = LosslessVideoTrimmer.selectPrimaryVideoTrack(extractor)
+                    if (primary != null) {
+                        val format = primary.second
+                        if (width <= 0 && format.containsKey(MediaFormat.KEY_WIDTH)) {
+                            width = format.getInteger(MediaFormat.KEY_WIDTH)
+                        }
+                        if (height <= 0 && format.containsKey(MediaFormat.KEY_HEIGHT)) {
+                            height = format.getInteger(MediaFormat.KEY_HEIGHT)
+                        }
+                        if (durationMs <= 0L && format.containsKey(MediaFormat.KEY_DURATION)) {
+                            durationMs = format.getLong(MediaFormat.KEY_DURATION) / 1000L
+                        }
+                        if (rotation == 0 && format.containsKey(MediaFormat.KEY_ROTATION)) {
+                            rotation = format.getInteger(MediaFormat.KEY_ROTATION)
                         }
                     }
                 }

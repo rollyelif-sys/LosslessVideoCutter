@@ -23,6 +23,11 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +63,12 @@ fun VideoPlayerSection(
     val primaryColor = MaterialTheme.colorScheme.primary
     val draftColor = MaterialTheme.colorScheme.secondary
     val trackBgColor = MaterialTheme.colorScheme.surfaceVariant
+
+    var isDragging by remember { mutableStateOf(false) }
+    var dragPositionMs by remember { mutableLongStateOf(0L) }
+    val safeDurationMs = durationMs.coerceAtLeast(1L)
+    val displayedPositionMs = (if (isDragging) dragPositionMs else currentPositionMs)
+        .coerceIn(0L, safeDurationMs)
 
     Column(modifier = modifier.fillMaxWidth()) {
         // 视频预览窗口
@@ -99,7 +110,7 @@ fun VideoPlayerSection(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = FormatUtils.formatTimePrecise(currentPositionMs),
+                    text = FormatUtils.formatTimePrecise(displayedPositionMs),
                     style = MaterialTheme.typography.titleMedium,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
@@ -181,11 +192,20 @@ fun VideoPlayerSection(
             }
         }
 
-        // 可拖动精准时间轴
+        // 可拖动精准时间轴（拖动时本地平滑更新，松手后再精准 seek，避免播放中回弹抖动）
         Slider(
-            value = currentPositionMs.coerceIn(0L, durationMs.coerceAtLeast(1L)).toFloat(),
-            onValueChange = { onSeekTo(it.toLong()) },
-            valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+            value = displayedPositionMs.toFloat(),
+            onValueChange = { newVal ->
+                isDragging = true
+                dragPositionMs = newVal.toLong().coerceIn(0L, safeDurationMs)
+            },
+            onValueChangeFinished = {
+                if (isDragging) {
+                    onSeekTo(dragPositionMs)
+                    isDragging = false
+                }
+            },
+            valueRange = 0f..safeDurationMs.toFloat(),
             colors = SliderDefaults.colors(
                 thumbColor = MaterialTheme.colorScheme.primary,
                 activeTrackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),

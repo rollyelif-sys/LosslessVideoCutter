@@ -2,14 +2,19 @@ name: Android APK Build
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main ]
+    tags:
+      - 'v*'
   pull_request:
-    branches: [ main, master ]
+    branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
-    name: Build Debug APK
+    name: Build APK
     runs-on: ubuntu-latest
 
     steps:
@@ -31,12 +36,21 @@ jobs:
       - name: Build Debug APK
         run: ./gradlew assembleDebug --stacktrace
 
-      - name: Print APK size
-        run: ls -lh app/build/outputs/apk/debug/*.apk
+      - name: Prepare APK artifact
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk LosslessVideoCutter.apk
+          ls -lh LosslessVideoCutter.apk
 
-      - name: Upload Debug APK artifact
+      - name: Upload APK to Actions Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: lossless-video-cutter-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: LosslessVideoCutter-APK
+          path: LosslessVideoCutter.apk
           if-no-files-found: error
+
+      - name: Create GitHub Release for tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: LosslessVideoCutter.apk
+          generate_release_notes: true
