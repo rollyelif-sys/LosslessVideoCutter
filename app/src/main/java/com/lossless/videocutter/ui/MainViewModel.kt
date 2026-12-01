@@ -80,6 +80,7 @@ data class MainUiState(
 
     /**
      * 将剪辑后连续时间轴上的位置（editedMs）映射到原视频中对应的片段与源时间戳。
+     * 采用左闭右开区间 [acc, end)（最后一段闭合），确保分割切口处精准归属右侧新段，避免播放死循环。
      */
     fun mapEditedToSource(editedMs: Long): SegmentMapping? {
         if (segments.isEmpty()) return null
@@ -88,7 +89,7 @@ data class MainUiState(
         segments.forEachIndexed { idx, seg ->
             val segDur = seg.durationMs
             val end = acc + segDur
-            if (clamped <= end || idx == segments.lastIndex) {
+            if (clamped < end || idx == segments.lastIndex) {
                 val offsetInSeg = (clamped - acc).coerceIn(0L, segDur)
                 return SegmentMapping(
                     segment = seg,
@@ -169,13 +170,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
 
-                // 后台异步抽取轻量级缩略图胶片条
+                // 后台异步抽取轻量级缩略图胶片条（按时长动态调整为 24~60 帧）
+                val thumbCount = (info.durationMs / 15_000L).toInt().coerceIn(24, 60)
                 thumbnailJob = viewModelScope.launch {
                     VideoThumbnailExtractor.extractThumbnails(
                         context = getApplication(),
                         uri = uri,
                         durationMs = info.durationMs,
-                        count = 28
+                        count = thumbCount
                     ) { batch ->
                         val imageBatch = batch.map { (ts, bmp) -> ts to bmp.asImageBitmap() }
                         _uiState.update { state ->
@@ -223,8 +225,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(isMuted = !it.isMuted) }
     }
 
-    fun selectSegment(segmentId: Long) {
-        _uiState.update { it.copy(selectedSegmentId = segmentId) }
+    /**
+     * 点击时间轴某一段：选中该段；若当前播放头不在该段内，则将播放头移至该段开头并返回源视频时间戳供预览联动。
+     */
+    fun selectSegment(segmentId: Long): Long? {
+        val state = _uiState.value
+        val idx = state.segments.indexOfFirst { it.id == segmentId }
+        if (idx < 0) return null
+
+        var segEditedStart = 0L
+        for (i in 0 until idx) {
+            segEditedStart += state.segments[i].durationMs
+        }
+        val seg = state.segments[idx]
+        val segEditedEnd = segEditedStart + seg.durationMs
+        val isPlayheadInside = state.editedPositionMs >= segEditedStart &&
+            (state.editedPositionMs < segEditedEnd || idx == state.segments.lastIndex && state.editedPositionMs <= segEditedEnd)
+
+        return if (isPlayheadInside) {
+            _uiState.update { it.copy(selectedSegmentId = segmentId) }
+            null
+        } else {
+            _uiState.update {
+                it.copy(
+                    selectedSegmentId = segmentId,
+                    editedPositionMs = segEditedStart
+                )
+            }
+            seg.startMs
+        }
     }
 
     fun zoomIn() {

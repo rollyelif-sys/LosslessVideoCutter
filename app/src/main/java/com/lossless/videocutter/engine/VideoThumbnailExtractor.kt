@@ -44,7 +44,7 @@ object VideoThumbnailExtractor {
                 val timeUs = timeMs * 1000L
 
                 val bmp = runCatching {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    val decoded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                         retriever.getScaledFrameAtTime(
                             timeUs,
                             MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
@@ -60,6 +60,18 @@ object VideoThumbnailExtractor {
                         } else {
                             null
                         }
+                    }
+                    // 转为 RGB_565 节省 50% 内存，支持长视频抽取最多 60 帧也仅占 ~1.6MB
+                    if (decoded != null && decoded.config != Bitmap.Config.RGB_565 && decoded.config != Bitmap.Config.HARDWARE) {
+                        val compact = decoded.copy(Bitmap.Config.RGB_565, false)
+                        if (compact != null) {
+                            decoded.recycle()
+                            compact
+                        } else {
+                            decoded
+                        }
+                    } else {
+                        decoded
                     }
                 }.getOrNull()
 

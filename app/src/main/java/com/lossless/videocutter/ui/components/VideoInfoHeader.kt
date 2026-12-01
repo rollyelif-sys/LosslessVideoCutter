@@ -32,8 +32,8 @@ import com.lossless.videocutter.util.FormatUtils
 fun VideoInfoHeader(
     videoInfo: VideoInfo?,
     isLoading: Boolean,
-    onPickFromGallery: () -> Unit,
-    onPickFromFiles: () -> Unit,
+    onOpenLocalPicker: () -> Unit,
+    onPickFromSaf: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -61,7 +61,7 @@ fun VideoInfoHeader(
                     if (videoInfo == null) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (isLoading) "正在读取视频元数据…" else "纯原生流复制 · 100% 离线 · 支持隐私空间",
+                            text = if (isLoading) "正在读取视频元数据…" else "纯原生流复制 · 100% 离线 · 零重编码",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -72,15 +72,15 @@ fun VideoInfoHeader(
                     modifier = Modifier.padding(start = 8.dp)
                 ) {
                     Button(
-                        onClick = onPickFromGallery,
+                        onClick = onOpenLocalPicker,
                         enabled = !isLoading,
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
-                        Text(text = "相册", style = MaterialTheme.typography.labelLarge)
+                        Text(text = if (videoInfo == null) "选择视频" else "更换视频", style = MaterialTheme.typography.labelLarge)
                     }
                     FilledTonalButton(
-                        onClick = onPickFromFiles,
+                        onClick = onPickFromSaf,
                         enabled = !isLoading,
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)

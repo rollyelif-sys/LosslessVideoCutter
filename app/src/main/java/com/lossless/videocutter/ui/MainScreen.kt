@@ -1,14 +1,18 @@
 package com.lossless.videocutter.ui
 
+import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,6 +36,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -58,9 +64,63 @@ import com.lossless.videocutter.ui.components.CoverPreviewDialog
 import com.lossless.videocutter.ui.components.EditorToolBar
 import com.lossless.videocutter.ui.components.ExportStateDialog
 import com.lossless.videocutter.ui.components.FilmstripTimeline
+import com.lossless.videocutter.ui.components.LocalVideoPickerDialog
 import com.lossless.videocutter.ui.components.VideoInfoHeader
 import com.lossless.videocutter.util.FormatUtils
 import kotlinx.coroutines.delay
+
+/**
+ * 检查本地视频读取权限状态，完整兼容 Android 14+「全部允许」与「仅允许部分访问」。
+ * @return Pair(是否有权访问本地视频, 是否为仅部分访问模式)
+ */
+private fun checkVideoReadAccess(context: Context): Pair<Boolean, Boolean> {
+    return when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+            val full = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_MEDIA_VIDEO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (full) {
+                true to false
+            } else {
+                val partial = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+                ) == PackageManager.PERMISSION_GRANTED
+                partial to partial
+            }
+        }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_MEDIA_VIDEO
+            ) == PackageManager.PERMISSION_GRANTED
+            granted to false
+        }
+        else -> {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            granted to false
+        }
+    }
+}
+
+private fun requiredVideoPermissions(): Array<String> {
+    return when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO,
+            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+        )
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+            Manifest.permission.READ_MEDIA_VIDEO
+        )
+        else -> arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        )
+    }
+}
 
 @Composable
 fun MainScreen(
@@ -72,8 +132,14 @@ fun MainScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsState()
     var showCoverDialog by remember { mutableStateOf(false) }
+    var showLocalPickerDialog by remember { mutableStateOf(false) }
+    var permissionVersion by remember { mutableIntStateOf(0) }
 
-    // 接收从隐私系统相册 / 文件管理器直接「分享」或「打开方式」传入的视频
+    val initialAccess = remember { checkVideoReadAccess(context) }
+    var hasVideoReadPermission by remember { mutableStateOf(initialAccess.first) }
+    var isPartialVideoAccess by remember { mutableStateOf(initialAccess.second) }
+
+    // 接收从系统相册 / 文件管理器直接「分享」或「打开方式」传入的视频
     LaunchedEffect(incomingVideoUri) {
         if (incomingVideoUri != null) {
             viewModel.loadVideo(incomingVideoUri)
@@ -182,16 +248,20 @@ fun MainScreen(
         }
     }
 
-    // 1. 隐私系统/系统相册选择器（Photo Picker，零权限直读当前用户空间相册）
-    val pickFromGalleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.loadVideo(uri)
+    // 1. 申请本地视频读取权限（完整支持 Android 14+ 全部允许与部分允许）
+    val requestPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        val (hasAccess, isPartial) = checkVideoReadAccess(context)
+        hasVideoReadPermission = hasAccess
+        isPartialVideoAccess = isPartial
+        permissionVersion++
+        if (!hasAccess) {
+            Toast.makeText(context, "未授予视频读取权限，也可使用「文件（SAF）」选择视频", Toast.LENGTH_SHORT).show()
         }
     }
 
-    // 2. 系统文件选择器（SAF，零权限读取当前用户空间任意目录）
+    // 2. 备用系统文件选择器（SAF）
     val openVideoLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -203,6 +273,17 @@ fun MainScreen(
                 )
             }
             viewModel.loadVideo(uri)
+        }
+    }
+
+    val openLocalPickerAction: () -> Unit = {
+        exoPlayer.pause()
+        val (hasAccess, isPartial) = checkVideoReadAccess(context)
+        hasVideoReadPermission = hasAccess
+        isPartialVideoAccess = isPartial
+        showLocalPickerDialog = true
+        if (!hasAccess) {
+            requestPermissionLauncher.launch(requiredVideoPermissions())
         }
     }
 
@@ -265,17 +346,12 @@ fun MainScreen(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // 1. 顶部视频信息栏 + 「相册 / 文件」双入口（全面兼容隐私空间/系统分身）
+            // 1. 顶部视频信息栏 + 主入口「选择视频（应用内本地查询）」& 备用「文件（SAF）」
             VideoInfoHeader(
                 videoInfo = uiState.videoInfo,
                 isLoading = uiState.isLoadingVideo || uiState.exportState is ExportState.Exporting,
-                onPickFromGallery = {
-                    exoPlayer.pause()
-                    pickFromGalleryLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                    )
-                },
-                onPickFromFiles = {
+                onOpenLocalPicker = openLocalPickerAction,
+                onPickFromSaf = {
                     exoPlayer.pause()
                     openVideoLauncher.launch(arrayOf("video/mp4", "video/*"))
                 }
@@ -283,7 +359,7 @@ fun MainScreen(
 
             val info = uiState.videoInfo
             if (info == null) {
-                // 未选择视频时的极简引导
+                // 未选择视频时的极简引导（点击卡片任意区域即可打开本地视频列表）
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -293,7 +369,10 @@ fun MainScreen(
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable(enabled = !uiState.isLoadingVideo, onClick = openLocalPickerAction)
                     ) {
                         Column(
                             modifier = Modifier
@@ -303,13 +382,13 @@ fun MainScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Text(
-                                text = "请选择本地视频开始无损剪辑",
+                                text = "点击此处选择本地视频开始无损剪辑",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "滑动时间轴到任意位置点「分割」，选中不要的中间片段点「删除」，\n" +
+                                text = "滑动时间轴到任意位置点「分割」，选中不要的中间片段点「删除段」，\n" +
                                     "支持随意剪掉多段中间内容，纯流复制 1~5 秒无损极速导出。",
                                 style = MaterialTheme.typography.bodySmall,
                                 textAlign = TextAlign.Center,
@@ -348,13 +427,13 @@ fun MainScreen(
                     )
                 }
 
-                // 3. 播控栏（撤销 / 重做 · 播放/暂停与 0.1s 时间 · 原声与缩放）
+                // 3. 播控栏（撤销 / 重做 · 播放/暂停与 0.1s 时间 · 原声与轨道缩放）
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         CompactActionBtn(
                             label = "撤销",
                             enabled = uiState.canUndo,
@@ -389,7 +468,7 @@ fun MainScreen(
                             }
                         },
                         shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = Color(0xFF1E293B),
                             contentColor = Color.White
@@ -398,7 +477,7 @@ fun MainScreen(
                         val icon = if (uiState.isPlaying) "⏸ " else "▶ "
                         Text(
                             text = "$icon${FormatUtils.formatTimePrecise(uiState.editedPositionMs)} / ${FormatUtils.formatTimePrecise(uiState.editedDurationMs)}",
-                            style = MaterialTheme.typography.labelLarge,
+                            style = MaterialTheme.typography.labelMedium,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -410,13 +489,23 @@ fun MainScreen(
                             enabled = true,
                             onClick = viewModel::toggleMute
                         )
+                        CompactActionBtn(
+                            label = "−",
+                            enabled = true,
+                            onClick = viewModel::zoomOut
+                        )
+                        CompactActionBtn(
+                            label = "+",
+                            enabled = true,
+                            onClick = viewModel::zoomIn
+                        )
                     }
                 }
 
-                // 4. 精准微调与时间轴缩放栏
+                // 4. 亚秒级精准微调栏（新增 ±0.2秒 卡点精度）
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     NudgeChip("-5秒", Modifier.weight(1f)) {
@@ -427,6 +516,14 @@ fun MainScreen(
                         exoPlayer.pause()
                         seekEditedPosition(uiState.editedPositionMs - 1_000L)
                     }
+                    NudgeChip("-0.2秒", Modifier.weight(1.1f)) {
+                        exoPlayer.pause()
+                        seekEditedPosition(uiState.editedPositionMs - 200L)
+                    }
+                    NudgeChip("+0.2秒", Modifier.weight(1.1f)) {
+                        exoPlayer.pause()
+                        seekEditedPosition(uiState.editedPositionMs + 200L)
+                    }
                     NudgeChip("+1秒", Modifier.weight(1f)) {
                         exoPlayer.pause()
                         seekEditedPosition(uiState.editedPositionMs + 1_000L)
@@ -435,11 +532,9 @@ fun MainScreen(
                         exoPlayer.pause()
                         seekEditedPosition(uiState.editedPositionMs + 5_000L)
                     }
-                    NudgeChip("缩小", Modifier.weight(0.9f)) { viewModel.zoomOut() }
-                    NudgeChip("放大", Modifier.weight(0.9f)) { viewModel.zoomIn() }
                 }
 
-                // 5. 剪映风格多段胶片时间轴（居中黄色指针 + 缩略图 + 选中高亮）
+                // 5. 剪映风格多段胶片时间轴（居中黄色指针 + 缩略图 + 点击联动预览）
                 FilmstripTimeline(
                     segments = uiState.segments,
                     selectedSegmentId = uiState.selectedSegmentId,
@@ -448,7 +543,10 @@ fun MainScreen(
                     dpPerSecond = uiState.dpPerSecond,
                     thumbnails = uiState.thumbnails,
                     onSelectSegment = { segId ->
-                        viewModel.selectSegment(segId)
+                        exoPlayer.pause()
+                        viewModel.selectSegment(segId)?.let { targetSourceMs ->
+                            exoPlayer.seekTo(targetSourceMs)
+                        }
                     },
                     onScrubPosition = { editedMs ->
                         if (exoPlayer.isPlaying) exoPlayer.pause()
@@ -467,6 +565,26 @@ fun MainScreen(
                 )
             }
         }
+    }
+
+    // 应用内本地 MediaStore 视频列表选择器
+    if (showLocalPickerDialog) {
+        LocalVideoPickerDialog(
+            hasPermission = hasVideoReadPermission,
+            isPartialAccess = isPartialVideoAccess,
+            permissionVersion = permissionVersion,
+            onRequestPermission = {
+                requestPermissionLauncher.launch(requiredVideoPermissions())
+            },
+            onSelectVideo = { item ->
+                showLocalPickerDialog = false
+                viewModel.loadVideo(item.contentUri)
+            },
+            onFallbackSaf = {
+                openVideoLauncher.launch(arrayOf("video/mp4", "video/*"))
+            },
+            onDismiss = { showLocalPickerDialog = false }
+        )
     }
 
     // 封面预览与管理弹窗
@@ -511,7 +629,7 @@ private fun CompactActionBtn(
         onClick = onClick,
         enabled = enabled,
         shape = RoundedCornerShape(10.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
         modifier = Modifier.height(34.dp)
     ) {
         Text(
@@ -540,7 +658,7 @@ private fun NudgeChip(
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Medium
         )
     }

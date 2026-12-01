@@ -93,8 +93,8 @@ fun FilmstripTimeline(
             }
     }
 
-    // 播放中或外部微调（-5秒/+5秒/删除/撤销）时，自动将轨道对齐到中心指针
-    LaunchedEffect(editedPositionMs, pxPerSecond) {
+    // 播放中、缩放轨道或外部微调（-5秒/+5秒/删除/撤销）时，自动将轨道对齐到中心指针
+    LaunchedEffect(editedPositionMs, pxPerSecond, scrollState.maxValue) {
         if (!scrollState.isScrollInProgress) {
             val targetScrollX = ((editedPositionMs / 1000f) * pxPerSecond).roundToInt()
                 .coerceIn(0, scrollState.maxValue)
