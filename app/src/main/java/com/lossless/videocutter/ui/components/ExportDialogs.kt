@@ -10,7 +10,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.LinearProgressIndicator
@@ -26,9 +29,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lossless.videocutter.model.CompatibilityItemRow
 import com.lossless.videocutter.model.ExportResult
 import com.lossless.videocutter.model.ExportState
+import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.util.FormatUtils
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -300,7 +306,8 @@ fun CoverPreviewDialog(
 
 @Composable
 fun IncompatibilityAlertDialog(
-    message: String,
+    reports: List<VideoIncompatibilityReport>,
+    extraErrorNotes: List<String> = emptyList(),
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -308,18 +315,82 @@ fun IncompatibilityAlertDialog(
         shape = RoundedCornerShape(18.dp),
         title = {
             Text(
-                text = "无法无损合并",
+                text = "参数不一致，无法无损合并",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.error
             )
         },
         text = {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "纯流复制（零重编码）要求合并视频的底层轨道参数一致，标红项为不匹配参数：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                reports.forEach { report ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "对比文件：${report.candidateVideoName}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+
+                        // 表头：参数 | 当前基准视频 | 新选视频
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "参数项",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(0.9f)
+                            )
+                            Text(
+                                text = "当前基准视频",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1.05f)
+                            )
+                            Text(
+                                text = "新选视频",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1.05f)
+                            )
+                        }
+
+                        report.rows.forEach { row ->
+                            ComparisonParamRow(row = row)
+                        }
+                    }
+                }
+
+                extraErrorNotes.forEach { note ->
+                    Text(
+                        text = note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
         },
         confirmButton = {
             Button(
@@ -330,4 +401,50 @@ fun IncompatibilityAlertDialog(
             }
         }
     )
+}
+
+@Composable
+private fun ComparisonParamRow(row: CompatibilityItemRow) {
+    val rowBg = if (row.isMatched) {
+        Color.Transparent
+    } else {
+        MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
+    }
+    val valueColor = if (row.isMatched) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.error
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(rowBg)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = (if (row.isMatched) "✓ " else "✗ ") + row.paramName,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (row.isMatched) FontWeight.Normal else FontWeight.Bold,
+            color = valueColor,
+            modifier = Modifier.weight(0.9f)
+        )
+        Text(
+            text = row.baseValue,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (row.isMatched) FontWeight.Normal else FontWeight.SemiBold,
+            color = valueColor,
+            modifier = Modifier.weight(1.05f)
+        )
+        Text(
+            text = row.candidateValue,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (row.isMatched) FontWeight.Normal else FontWeight.Bold,
+            color = valueColor,
+            modifier = Modifier.weight(1.05f)
+        )
+    }
 }

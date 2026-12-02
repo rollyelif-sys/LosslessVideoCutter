@@ -200,18 +200,20 @@ object LosslessVideoTrimmer {
                 throw IOException("未在文件中检测到有效的视频或音频轨道")
             }
 
-            // 再次在导出层兜底校验多视频轨道兼容性（带安全读取防护）
+            // 再次在导出层兜底校验多视频轨道兼容性（使用实际显示裁切分辨率，兼容 1088 宏块对齐高度）
             if (bundles.size > 1 && baseVideoFormat != null) {
                 val baseMime = baseVideoFormat.getString(MediaFormat.KEY_MIME)
-                val baseW = getIntSafe(baseVideoFormat, MediaFormat.KEY_WIDTH)
-                val baseH = getIntSafe(baseVideoFormat, MediaFormat.KEY_HEIGHT)
+                val (baseW, baseH) = VideoMetadataReader.extractDisplayResolution(baseVideoFormat)
                 for ((_, b) in bundles) {
                     val vf = b.videoFormat ?: throw IllegalArgumentException("部分视频缺少视频轨，无法无损合并")
                     val m = vf.getString(MediaFormat.KEY_MIME)
-                    val w = getIntSafe(vf, MediaFormat.KEY_WIDTH)
-                    val h = getIntSafe(vf, MediaFormat.KEY_HEIGHT)
-                    if (m != baseMime || w != baseW || h != baseH) {
-                        throw IllegalArgumentException("存在编码或分辨率不一致的视频片段，无法无损合并")
+                    val (w, h) = VideoMetadataReader.extractDisplayResolution(vf)
+                    val widthMatch = w == baseW
+                    val heightMatch = h == baseH || (kotlin.math.abs(h - baseH) <= 8 && max(h, baseH) % 16 == 0)
+                    if (m != baseMime || !widthMatch || !heightMatch) {
+                        throw IllegalArgumentException(
+                            "存在编码或分辨率不一致的视频片段（基准: $baseMime ${baseW}×${baseH}，当前: $m ${w}×${h}），无法无损合并"
+                        )
                     }
                 }
             }

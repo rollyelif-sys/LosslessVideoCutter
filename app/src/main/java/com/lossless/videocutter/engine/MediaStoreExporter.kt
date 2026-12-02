@@ -2,6 +2,7 @@ package com.lossless.videocutter.engine
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -26,7 +27,7 @@ import kotlin.coroutines.resume
 
 object MediaStoreExporter {
 
-    private const val OUTPUT_SUBFOLDER = "无损剪辑"
+    const val OUTPUT_SUBFOLDER = "无损剪辑"
 
     suspend fun exportToGallery(
         context: Context,
@@ -76,6 +77,7 @@ object MediaStoreExporter {
         }
     }
 
+    @Suppress("DEPRECATION")
     private suspend fun exportWithMediaStoreApi29Plus(
         context: Context,
         totalOriginalSizeBytes: Long,
@@ -90,11 +92,14 @@ object MediaStoreExporter {
     ): ExportResult {
         val resolver = context.contentResolver
         val relativePath = "${Environment.DIRECTORY_MOVIES}/$OUTPUT_SUBFOLDER"
+        val nowSec = System.currentTimeMillis() / 1000L
 
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, outputFileName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
             put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Video.Media.DATE_ADDED, nowSec)
+            put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
 
@@ -103,6 +108,7 @@ object MediaStoreExporter {
             ?: throw IOException("无法在系统相册目录 Movies/$OUTPUT_SUBFOLDER 创建输出文件")
 
         try {
+            // 1. 完成全部流复制写入，并确保 MediaMuxer.release() 与 ParcelFileDescriptor.close() 均已彻底关闭落盘
             resolver.openFileDescriptor(outputUri, "rw")?.use { pfd ->
                 LosslessVideoTrimmer.trimAndConcat(
                     context = context,
@@ -112,14 +118,45 @@ object MediaStoreExporter {
                     coverKeyframeUs = coverKeyframeUs,
                     onProgress = onProgress
                 )
+                runCatching { pfd.fileDescriptor.sync() }
             } ?: throw IOException("无法获取输出文件写入句柄")
 
+            // 2. 落盘关闭后显式读取真实输出字节数与时长
+            val actualSizeBytes = queryActualStatSize(context, outputUri)
+            val estimatedDurMs = segments.sumOf { it.durationMs }.coerceAtLeast(1L)
+            val actualDurationMs = readActualDurationMs(context, outputUri, estimatedDurMs)
+            val finishSec = System.currentTimeMillis() / 1000L
+
+            // 3. 显式将 SIZE、DURATION、DATE_MODIFIED 与 IS_PENDING = 0 一并写回 MediaStore 索引
             val doneValues = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
+                put(MediaStore.Video.Media.DATE_MODIFIED, finishSec)
+                if (actualSizeBytes > 0L) {
+                    put(MediaStore.Video.Media.SIZE, actualSizeBytes)
+                }
+                if (actualDurationMs > 0L) {
+                    put(MediaStore.Video.Media.DURATION, actualDurationMs)
+                }
             }
             resolver.update(outputUri, doneValues, null, null)
 
-            val outputSizeBytes = queryFileSize(context, outputUri)
+            // 4. 额外触发 MediaScannerConnection.scanFile 确保各厂商定制 ROM 相册与本应用 MediaStore 立即索引可见
+            val realFilePath = queryDataFilePath(context, outputUri)
+            if (!realFilePath.isNullOrBlank()) {
+                withTimeoutOrNull(1_500L) {
+                    suspendCancellableCoroutine<Unit> { cont ->
+                        MediaScannerConnection.scanFile(
+                            context,
+                            arrayOf(realFilePath),
+                            arrayOf("video/mp4")
+                        ) { _, _ ->
+                            if (cont.isActive) cont.resume(Unit)
+                        }
+                    }
+                }
+            }
+
+            val finalSize = if (actualSizeBytes > 0L) actualSizeBytes else queryFileSize(context, outputUri)
             val elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L)
 
             return ExportResult(
@@ -127,7 +164,7 @@ object MediaStoreExporter {
                 displayName = outputFileName,
                 displayPath = displayPath,
                 elapsedMs = elapsedMs,
-                outputSizeBytes = outputSizeBytes,
+                outputSizeBytes = finalSize,
                 originalSizeBytes = totalOriginalSizeBytes,
                 segmentCount = segments.size,
                 sourceVideoCount = sourceCount
@@ -173,6 +210,7 @@ object MediaStoreExporter {
                     coverKeyframeUs = coverKeyframeUs,
                     onProgress = onProgress
                 )
+                runCatching { pfd.fileDescriptor.sync() }
             }
 
             val scannedUri = withTimeoutOrNull(3_000L) {
@@ -214,6 +252,48 @@ object MediaStoreExporter {
         val tag = if (sourceCount > 1) "合并${sourceCount}段" else "无损剪辑"
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         return "${baseName}_${tag}_${timestamp}.mp4"
+    }
+
+    private fun queryActualStatSize(context: Context, uri: Uri): Long {
+        val stat = runCatching {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+        }.getOrDefault(0L)
+        return if (stat > 0L) stat else queryFileSize(context, uri)
+    }
+
+    private fun readActualDurationMs(context: Context, uri: Uri, fallbackMs: Long): Long {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull()
+                ?.takeIf { it > 0L }
+                ?: fallbackMs
+        } catch (_: Exception) {
+            fallbackMs
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun queryDataFilePath(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.Video.Media.DATA),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
     }
 
     private fun queryFileSize(context: Context, uri: Uri): Long {

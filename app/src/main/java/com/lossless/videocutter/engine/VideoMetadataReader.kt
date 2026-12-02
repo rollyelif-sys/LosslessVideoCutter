@@ -6,17 +6,56 @@ import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.lossless.videocutter.model.CompatibilityItemRow
+import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.model.VideoInfo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.nio.ByteBuffer
 
 data class CompatibilityCheckResult(
     val compatible: Boolean,
-    val reasonDetail: String? = null
+    val report: VideoIncompatibilityReport
 )
 
 object VideoMetadataReader {
+
+    private const val KEY_CROP_LEFT = "crop-left"
+    private const val KEY_CROP_RIGHT = "crop-right"
+    private const val KEY_CROP_TOP = "crop-top"
+    private const val KEY_CROP_BOTTOM = "crop-bottom"
+
+    /**
+     * 优先读取 MediaFormat 的显示裁切区域（解决 1080p 宏块对齐编码为 1920x1088 导致误判分辨率不同的问题），
+     * 无裁切字段时再回退读取 KEY_WIDTH / KEY_HEIGHT。
+     */
+    fun extractDisplayResolution(format: MediaFormat): Pair<Int, Int> {
+        if (format.containsKey(KEY_CROP_LEFT) &&
+            format.containsKey(KEY_CROP_RIGHT) &&
+            format.containsKey(KEY_CROP_TOP) &&
+            format.containsKey(KEY_CROP_BOTTOM)
+        ) {
+            val cropW = runCatching {
+                format.getInteger(KEY_CROP_RIGHT) - format.getInteger(KEY_CROP_LEFT) + 1
+            }.getOrDefault(0)
+            val cropH = runCatching {
+                format.getInteger(KEY_CROP_BOTTOM) - format.getInteger(KEY_CROP_TOP) + 1
+            }.getOrDefault(0)
+            if (cropW > 0 && cropH > 0) {
+                return cropW to cropH
+            }
+        }
+        val w = if (format.containsKey(MediaFormat.KEY_WIDTH)) {
+            runCatching { format.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(0)
+        } else {
+            0
+        }
+        val h = if (format.containsKey(MediaFormat.KEY_HEIGHT)) {
+            runCatching { format.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(0)
+        } else {
+            0
+        }
+        return w to h
+    }
 
     suspend fun read(context: Context, uri: Uri): VideoInfo = withContext(Dispatchers.IO) {
         var displayName = "未命名视频.mp4"
@@ -42,16 +81,16 @@ object VideoMetadataReader {
         }
 
         if (fileSizeBytes <= 0L) {
-            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                if (afd.length > 0L) {
-                    fileSizeBytes = afd.length
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                if (pfd.statSize > 0L) {
+                    fileSizeBytes = pfd.statSize
                 }
             }
         }
 
         var durationMs = 0L
-        var width = 0
-        var height = 0
+        var retrieverWidth = 0
+        var retrieverHeight = 0
         var rotation = 0
         var metaBitrate = 0L
 
@@ -60,9 +99,9 @@ object VideoMetadataReader {
             retriever.setDataSource(context, uri)
             durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                 ?.toLongOrNull() ?: 0L
-            width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+            retrieverWidth = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
                 ?.toIntOrNull() ?: 0
-            height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+            retrieverHeight = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                 ?.toIntOrNull() ?: 0
             rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
                 ?.toIntOrNull() ?: 0
@@ -72,14 +111,13 @@ object VideoMetadataReader {
             runCatching { retriever.release() }
         }
 
+        var width = retrieverWidth
+        var height = retrieverHeight
         var videoMime: String? = null
-        var videoCsdFingerprint = ""
         var audioMime: String? = null
         var audioSampleRate = 0
         var audioChannelCount = 0
-        var audioCsdFingerprint = ""
 
-        // 使用 MediaExtractor 读取精确的视频/音频轨道编解码格式与 CSD 参数集指纹（用于多视频无损合并兼容性校验）
         val extractor = MediaExtractor()
         try {
             context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
@@ -88,12 +126,17 @@ object VideoMetadataReader {
                 if (primary != null) {
                     val vFormat = primary.second
                     videoMime = vFormat.getString(MediaFormat.KEY_MIME)
-                    videoCsdFingerprint = extractCsdFingerprint(vFormat)
-                    if (vFormat.containsKey(MediaFormat.KEY_WIDTH)) {
-                        width = vFormat.getInteger(MediaFormat.KEY_WIDTH)
-                    }
-                    if (vFormat.containsKey(MediaFormat.KEY_HEIGHT)) {
-                        height = vFormat.getInteger(MediaFormat.KEY_HEIGHT)
+                    val (dispW, dispH) = extractDisplayResolution(vFormat)
+                    // 若 MediaMetadataRetriever 给出了标准显示宽高（如 1920x1080），而 MediaFormat 是未写 crop 的 1088 宏块高度，优先采用实际显示宽高
+                    if (dispW > 0 && dispH > 0) {
+                        val isMacroblockPadded = retrieverWidth == dispW &&
+                            retrieverHeight > 0 &&
+                            dispH - retrieverHeight in 1..15 &&
+                            dispH % 16 == 0
+                        if (!isMacroblockPadded) {
+                            width = dispW
+                            height = dispH
+                        }
                     }
                     if (durationMs <= 0L && vFormat.containsKey(MediaFormat.KEY_DURATION)) {
                         durationMs = vFormat.getLong(MediaFormat.KEY_DURATION) / 1000L
@@ -108,7 +151,6 @@ object VideoMetadataReader {
                     val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
                     if (mime.startsWith("audio/")) {
                         audioMime = mime
-                        audioCsdFingerprint = extractCsdFingerprint(format)
                         if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             audioSampleRate = runCatching { format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(0)
                         }
@@ -139,93 +181,88 @@ object VideoMetadataReader {
             fileSizeBytes = fileSizeBytes,
             averageBitrateBps = averageBitrateBps,
             videoMime = videoMime,
-            videoCsdFingerprint = videoCsdFingerprint,
             audioMime = audioMime,
             audioSampleRate = audioSampleRate,
-            audioChannelCount = audioChannelCount,
-            audioCsdFingerprint = audioCsdFingerprint
+            audioChannelCount = audioChannelCount
         )
     }
 
     /**
-     * 校验待追加的新视频与工程首个视频是否满足 MediaMuxer 物理无损流合并条件：
-     * - 视频轨：MIME 类型、编码宽高、旋转角度（防止 90° 与 270° 倒立）、SPS/PPS 参数集（csd）一致
-     * - 音频轨：音轨存在性、音频 MIME 类型、采样率、声道数及 AudioSpecificConfig（csd-0）一致
+     * 逐项比对「当前基准视频」与「新选视频」的 5 项核心流复制参数（移除过严的字节级 SPS/PPS 拦截，解决同规格 1080p/25fps 误拦）。
      */
     fun checkLosslessMergeCompatibility(base: VideoInfo, candidate: VideoInfo): CompatibilityCheckResult {
-        if (base.videoMime != candidate.videoMime) {
-            return CompatibilityCheckResult(
-                compatible = false,
-                reasonDetail = "视频编码不同：当前为 ${base.videoMime ?: "无"}，待添加为 ${candidate.videoMime ?: "无"}"
-            )
+        val videoMimeMatch = base.videoMime == candidate.videoMime
+
+        val resMatch = base.effectiveWidth == candidate.effectiveWidth &&
+            base.effectiveHeight == candidate.effectiveHeight &&
+            base.rotationDegrees == candidate.rotationDegrees
+
+        val baseResText = if (base.rotationDegrees != 0) {
+            "${base.effectiveWidth}×${base.effectiveHeight} (${base.rotationDegrees}°)"
+        } else {
+            "${base.effectiveWidth}×${base.effectiveHeight}"
         }
-        if (base.width != candidate.width || base.height != candidate.height ||
-            base.effectiveWidth != candidate.effectiveWidth || base.effectiveHeight != candidate.effectiveHeight
-        ) {
-            return CompatibilityCheckResult(
-                compatible = false,
-                reasonDetail = "分辨率不同：当前为 ${base.effectiveWidth}×${base.effectiveHeight}，" +
-                    "待添加为 ${candidate.effectiveWidth}×${candidate.effectiveHeight}"
-            )
-        }
-        if (base.rotationDegrees != candidate.rotationDegrees) {
-            return CompatibilityCheckResult(
-                compatible = false,
-                reasonDetail = "视频旋转方向不同：当前为 ${base.rotationDegrees}°，待添加为 ${candidate.rotationDegrees}°（强行无损合并会导致画面倒置）"
-            )
-        }
-        if (base.videoCsdFingerprint.isNotEmpty() &&
-            candidate.videoCsdFingerprint.isNotEmpty() &&
-            base.videoCsdFingerprint != candidate.videoCsdFingerprint
-        ) {
-            return CompatibilityCheckResult(
-                compatible = false,
-                reasonDetail = "视频编码参数集（Profile/Level/SPS/PPS）不一致，跨编码源直接流复制会导致第二段花屏"
-            )
+        val candResText = if (candidate.rotationDegrees != 0) {
+            "${candidate.effectiveWidth}×${candidate.effectiveHeight} (${candidate.rotationDegrees}°)"
+        } else {
+            "${candidate.effectiveWidth}×${candidate.effectiveHeight}"
         }
 
         val baseHasAudio = !base.audioMime.isNullOrBlank()
         val candHasAudio = !candidate.audioMime.isNullOrBlank()
-        if (baseHasAudio != candHasAudio) {
-            return CompatibilityCheckResult(
-                compatible = false,
-                reasonDetail = if (baseHasAudio) "当前视频包含音轨，而待添加视频无音轨" else "当前视频无音轨，而待添加视频包含音轨"
+        val audioMimeMatch = base.audioMime.orEmpty() == candidate.audioMime.orEmpty()
+        val sampleRateMatch = if (!baseHasAudio && !candHasAudio) {
+            true
+        } else {
+            base.audioSampleRate == candidate.audioSampleRate
+        }
+        val channelMatch = if (!baseHasAudio && !candHasAudio) {
+            true
+        } else {
+            base.audioChannelCount == candidate.audioChannelCount
+        }
+
+        val rows = listOf(
+            CompatibilityItemRow(
+                paramName = "视频编码",
+                baseValue = base.videoMime ?: "无视频轨",
+                candidateValue = candidate.videoMime ?: "无视频轨",
+                isMatched = videoMimeMatch
+            ),
+            CompatibilityItemRow(
+                paramName = "显示分辨率",
+                baseValue = baseResText,
+                candidateValue = candResText,
+                isMatched = resMatch
+            ),
+            CompatibilityItemRow(
+                paramName = "音频编码",
+                baseValue = base.audioMime ?: "无音轨",
+                candidateValue = candidate.audioMime ?: "无音轨",
+                isMatched = audioMimeMatch
+            ),
+            CompatibilityItemRow(
+                paramName = "音频采样率",
+                baseValue = if (baseHasAudio) "${base.audioSampleRate} Hz" else "—",
+                candidateValue = if (candHasAudio) "${candidate.audioSampleRate} Hz" else "—",
+                isMatched = sampleRateMatch
+            ),
+            CompatibilityItemRow(
+                paramName = "音频声道数",
+                baseValue = if (baseHasAudio) "${base.audioChannelCount} 声道" else "—",
+                candidateValue = if (candHasAudio) "${candidate.audioChannelCount} 声道" else "—",
+                isMatched = channelMatch
             )
-        }
-        if (baseHasAudio && candHasAudio) {
-            if (base.audioMime != candidate.audioMime ||
-                base.audioSampleRate != candidate.audioSampleRate ||
-                base.audioChannelCount != candidate.audioChannelCount ||
-                (base.audioCsdFingerprint.isNotEmpty() &&
-                    candidate.audioCsdFingerprint.isNotEmpty() &&
-                    base.audioCsdFingerprint != candidate.audioCsdFingerprint)
-            ) {
-                return CompatibilityCheckResult(
-                    compatible = false,
-                    reasonDetail = "音频编码参数不同：当前为 ${base.audioMime} ${base.audioSampleRate}Hz ${base.audioChannelCount}声道，" +
-                        "待添加为 ${candidate.audioMime} ${candidate.audioSampleRate}Hz ${candidate.audioChannelCount}声道"
-                )
-            }
-        }
+        )
 
-        return CompatibilityCheckResult(compatible = true)
-    }
-
-    private fun extractCsdFingerprint(format: MediaFormat): String {
-        val sb = StringBuilder()
-        for (key in arrayOf("csd-0", "csd-1", "csd-2")) {
-            if (format.containsKey(key)) {
-                val buf: ByteBuffer? = runCatching { format.getByteBuffer(key) }.getOrNull()
-                if (buf != null) {
-                    val dup = buf.duplicate()
-                    sb.append(key).append(':')
-                    while (dup.hasRemaining()) {
-                        sb.append(String.format("%02X", dup.get()))
-                    }
-                    sb.append(';')
-                }
-            }
-        }
-        return sb.toString()
+        val allMatched = rows.all { it.isMatched }
+        return CompatibilityCheckResult(
+            compatible = allMatched,
+            report = VideoIncompatibilityReport(
+                baseVideoName = base.displayName,
+                candidateVideoName = candidate.displayName,
+                rows = rows
+            )
+        )
     }
 }

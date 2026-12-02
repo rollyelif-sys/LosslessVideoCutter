@@ -28,9 +28,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -69,7 +71,11 @@ private const val PREFS_NAME = "local_video_picker_prefs"
 private const val KEY_ISOLATE_SPACE = "isolate_current_space"
 private const val KEY_HIDDEN_FOLDER_KEYS = "hidden_folder_keys"
 private const val KEY_LAST_SELECTED_FOLDER_KEY = "last_selected_folder_key"
+private const val KEY_SORT_BY_NAME = "sort_by_name"
+private const val KEY_SORT_DESCENDING = "sort_descending"
+
 private const val ALL_FOLDERS_SENTINEL = "__ALL__"
+private const val EXPORTED_FOLDER_SENTINEL = "__APP_EXPORTED__"
 
 private data class FolderGroup(
     val key: String,
@@ -79,9 +85,51 @@ private data class FolderGroup(
     val displayLabel: String
 )
 
+/**
+ * 自然文件名比较器（使 Ep1, Ep2, Ep10 按数字大小正序排列，而非字典序 Ep1, Ep10, Ep2）。
+ */
+private fun compareNaturalName(a: String, b: String): Int {
+    var ia = 0
+    var ib = 0
+    val na = a.length
+    val nb = b.length
+    while (ia < na && ib < nb) {
+        val ca = a[ia]
+        val cb = b[ib]
+        if (ca.isDigit() && cb.isDigit()) {
+            var za = ia
+            while (za < na && a[za] == '0') za++
+            var zb = ib
+            while (zb < nb && b[zb] == '0') zb++
+            var ea = za
+            while (ea < na && a[ea].isDigit()) ea++
+            var eb = zb
+            while (eb < nb && b[eb].isDigit()) eb++
+
+            val lenDiff = (ea - za) - (eb - zb)
+            if (lenDiff != 0) return lenDiff
+            for (k in 0 until (ea - za)) {
+                val d = a[za + k].compareTo(b[zb + k])
+                if (d != 0) return d
+            }
+            val zeroDiff = (za - ia) - (zb - ib)
+            if (zeroDiff != 0) return zeroDiff
+            ia = ea
+            ib = eb
+        } else {
+            val d = ca.lowercaseChar().compareTo(cb.lowercaseChar())
+            if (d != 0) return d
+            ia++
+            ib++
+        }
+    }
+    return (na - ia) - (nb - ib)
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LocalVideoPickerDialog(
+    openSessionId: Int,
     isAppendMode: Boolean,
     hasPermission: Boolean,
     isPartialAccess: Boolean,
@@ -100,10 +148,16 @@ fun LocalVideoPickerDialog(
     var hiddenFolderKeys by remember {
         mutableStateOf(prefs.getStringSet(KEY_HIDDEN_FOLDER_KEYS, emptySet())?.toSet() ?: emptySet())
     }
-    // 自动恢复上次选中的文件夹（默认记住用户常用目录）
     var selectedFolderKey by remember {
         val saved = prefs.getString(KEY_LAST_SELECTED_FOLDER_KEY, ALL_FOLDERS_SENTINEL)
         mutableStateOf(if (saved.isNullOrBlank() || saved == ALL_FOLDERS_SENTINEL) null else saved)
+    }
+    // 持久化记忆排序字段（默认 false=按修改时间，true=按文件名）与正倒序（默认 true=倒序最新在前）
+    var sortByName by remember {
+        mutableStateOf(prefs.getBoolean(KEY_SORT_BY_NAME, false))
+    }
+    var sortDescending by remember {
+        mutableStateOf(prefs.getBoolean(KEY_SORT_DESCENDING, true))
     }
 
     var rawVideos by remember { mutableStateOf<List<LocalVideoItem>>(emptyList()) }
@@ -116,7 +170,6 @@ fun LocalVideoPickerDialog(
     var showFolderDropdown by remember { mutableStateOf(false) }
     var folderPendingHide by remember { mutableStateOf<FolderGroup?>(null) }
 
-    // 多选已勾选的视频列表（保持勾选顺序）
     val selectedItems = remember { mutableStateListOf<LocalVideoItem>() }
 
     val saveSelectedFolder: (String?) -> Unit = { folderKey ->
@@ -126,7 +179,8 @@ fun LocalVideoPickerDialog(
             .apply()
     }
 
-    LaunchedEffect(hasPermission, permissionVersion, refreshKey, isolateCurrentSpace) {
+    // 每次打开弹窗（openSessionId 递增）均强制重新查询 MediaStore，绝不使用导出前的旧缓存
+    LaunchedEffect(hasPermission, permissionVersion, openSessionId, refreshKey, isolateCurrentSpace) {
         if (!hasPermission) return@LaunchedEffect
         isLoading = true
         loadError = null
@@ -145,17 +199,25 @@ fun LocalVideoPickerDialog(
         }
     }
 
+    // 本应用导出的「无损剪辑」目录始终可见，不受隐藏目录影响
     val visibleVideos = remember(rawVideos, hiddenFolderKeys) {
         if (hiddenFolderKeys.isEmpty()) {
             rawVideos
         } else {
-            rawVideos.filter { it.folderKey !in hiddenFolderKeys }
+            rawVideos.filter { it.isAppExportedVideo || it.folderKey !in hiddenFolderKeys }
         }
     }
 
-    // 按 BUCKET_DISPLAY_NAME + RELATIVE_PATH 分组统计文件夹
+    val exportedVideosCount = remember(visibleVideos) {
+        visibleVideos.count { it.isAppExportedVideo || it.folderName == LocalVideoRepository.APP_EXPORT_FOLDER_NAME }
+    }
+
+    // 其他普通目录分组（剔除已单独置顶的「无损剪辑」目录避免重复标签）
     val folderGroups = remember(visibleVideos) {
-        val grouped = visibleVideos.groupBy { it.folderKey }
+        val nonExportVideos = visibleVideos.filterNot {
+            it.isAppExportedVideo || it.folderName == LocalVideoRepository.APP_EXPORT_FOLDER_NAME
+        }
+        val grouped = nonExportVideos.groupBy { it.folderKey }
         val duplicateNames = grouped.values
             .map { it.first().folderName }
             .groupingBy { it }
@@ -181,18 +243,39 @@ fun LocalVideoPickerDialog(
     }
 
     val effectiveFolderKey = remember(selectedFolderKey, folderGroups) {
-        if (selectedFolderKey != null && folderGroups.any { it.key == selectedFolderKey }) {
-            selectedFolderKey
-        } else {
-            null
+        when {
+            selectedFolderKey == EXPORTED_FOLDER_SENTINEL -> EXPORTED_FOLDER_SENTINEL
+            selectedFolderKey != null && folderGroups.any { it.key == selectedFolderKey } -> selectedFolderKey
+            else -> null
         }
     }
 
-    val filteredVideos = remember(visibleVideos, effectiveFolderKey) {
-        if (effectiveFolderKey == null) {
-            visibleVideos
+    // 文件夹过滤 + 顺序/倒序 & 按时间/按名称排序
+    val filteredAndSortedVideos = remember(visibleVideos, effectiveFolderKey, sortByName, sortDescending) {
+        val baseList = when (effectiveFolderKey) {
+            null -> visibleVideos
+            EXPORTED_FOLDER_SENTINEL -> visibleVideos.filter {
+                it.isAppExportedVideo || it.folderName == LocalVideoRepository.APP_EXPORT_FOLDER_NAME
+            }
+            else -> visibleVideos.filter { it.folderKey == effectiveFolderKey }
+        }
+
+        val comparator = if (sortByName) {
+            Comparator<LocalVideoItem> { a, b ->
+                val cmp = compareNaturalName(a.displayName, b.displayName)
+                if (cmp != 0) cmp else a.id.compareTo(b.id)
+            }
         } else {
-            visibleVideos.filter { it.folderKey == effectiveFolderKey }
+            Comparator<LocalVideoItem> { a, b ->
+                val cmp = a.dateModifiedSec.compareTo(b.dateModifiedSec)
+                if (cmp != 0) cmp else a.id.compareTo(b.id)
+            }
+        }
+
+        if (sortDescending) {
+            baseList.sortedWith(comparator.reversed())
+        } else {
+            baseList.sortedWith(comparator)
         }
     }
 
@@ -209,11 +292,11 @@ fun LocalVideoPickerDialog(
             tonalElevation = 6.dp
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // 1. 顶部标题栏 + 文件夹下拉菜单入口
+                // 1. 顶部标题栏
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -228,7 +311,7 @@ fun LocalVideoPickerDialog(
                             if (!hasPermission) {
                                 append("需要视频读取权限以扫描本地视频")
                             } else {
-                                append("共 ${filteredVideos.size} 个视频")
+                                append("共 ${filteredAndSortedVideos.size} 个视频")
                                 if (autoFilteredCount > 0) {
                                     append(" · 已过滤 $autoFilteredCount 个外部视频")
                                 }
@@ -269,6 +352,13 @@ fun LocalVideoPickerDialog(
                                         text = { Text("全部视频 (${visibleVideos.size})") },
                                         onClick = {
                                             saveSelectedFolder(null)
+                                            showFolderDropdown = false
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("无损剪辑 ($exportedVideosCount)") },
+                                        onClick = {
+                                            saveSelectedFolder(EXPORTED_FOLDER_SENTINEL)
                                             showFolderDropdown = false
                                         }
                                     )
@@ -359,13 +449,71 @@ fun LocalVideoPickerDialog(
                     }
                 }
 
-                // 2. 文件夹横向标签栏（单击选中并自动记忆目录；长按弹出隐藏该文件夹）
-                if (hasPermission && (folderGroups.isNotEmpty() || hiddenFolderKeys.isNotEmpty())) {
+                // 2. 醒目的排序控制栏（按时间/按文件名 + 倒序/顺序 一键切换，自动记住状态）
+                if (hasPermission) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            FilledTonalButton(
+                                onClick = {
+                                    val next = !sortByName
+                                    sortByName = next
+                                    prefs.edit().putBoolean(KEY_SORT_BY_NAME, next).apply()
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = if (sortByName) "排序：按文件名" else "排序：按修改时间",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+
+                            FilledTonalButton(
+                                onClick = {
+                                    val next = !sortDescending
+                                    sortDescending = next
+                                    prefs.edit().putBoolean(KEY_SORT_DESCENDING, next).apply()
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                ),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                val orderLabel = when {
+                                    sortByName && !sortDescending -> "↑ 顺序 (A→Z / 1→9)"
+                                    sortByName && sortDescending -> "↓ 倒序 (Z→A / 9→1)"
+                                    !sortByName && !sortDescending -> "↑ 顺序 (最早在前)"
+                                    else -> "↓ 倒序 (最新在前)"
+                                }
+                                Text(
+                                    text = orderLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    // 3. 顶部固定文件夹标签栏（首屏清晰固定展示「全部」和「无损剪辑」，后跟其余文件夹）
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -373,6 +521,12 @@ fun LocalVideoPickerDialog(
                             label = "全部 (${visibleVideos.size})",
                             selected = effectiveFolderKey == null,
                             onClick = { saveSelectedFolder(null) },
+                            onLongClick = null
+                        )
+                        FolderTagChip(
+                            label = "无损剪辑 ($exportedVideosCount)",
+                            selected = effectiveFolderKey == EXPORTED_FOLDER_SENTINEL,
+                            onClick = { saveSelectedFolder(EXPORTED_FOLDER_SENTINEL) },
                             onLongClick = null
                         )
                         folderGroups.forEach { group ->
@@ -384,18 +538,11 @@ fun LocalVideoPickerDialog(
                             )
                         }
                     }
-                    Text(
-                        text = "提示：点击标签切换并自动记住常用目录，长按目录标签可将其隐藏",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
-                    )
                 }
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-                // 3. 视频列表主区域
+                // 4. 视频列表主区域
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -461,7 +608,7 @@ fun LocalVideoPickerDialog(
                             }
                         }
 
-                        filteredVideos.isEmpty() -> {
+                        filteredAndSortedVideos.isEmpty() -> {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -470,14 +617,20 @@ fun LocalVideoPickerDialog(
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Text(
-                                    text = "当前目录下暂无视频",
+                                    text = if (effectiveFolderKey == EXPORTED_FOLDER_SENTINEL) {
+                                        "「无损剪辑」目录暂无已导出的视频"
+                                    } else {
+                                        "当前目录下暂无视频"
+                                    },
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = if (autoFilteredCount > 0 || hiddenFolderKeys.isNotEmpty()) {
+                                    text = if (effectiveFolderKey != null) {
+                                        "可点击上方「全部」标签查看其他目录中的视频，或点击右上角「刷新」。"
+                                    } else if (autoFilteredCount > 0 || hiddenFolderKeys.isNotEmpty()) {
                                         "已过滤外部或已隐藏目录的视频，可在右上角「目录▾」中管理或恢复。"
                                     } else {
                                         "请确认视频已保存在本地目录中，或点击左下角通过系统文件选择。"
@@ -494,7 +647,7 @@ fun LocalVideoPickerDialog(
                                 contentPadding = PaddingValues(12.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                items(filteredVideos, key = { it.id }) { item ->
+                                items(filteredAndSortedVideos, key = { it.id }) { item ->
                                     val selectedOrderIndex = selectedItems.indexOfFirst { it.id == item.id }
                                     LocalVideoRow(
                                         item = item,
@@ -519,7 +672,7 @@ fun LocalVideoPickerDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-                // 4. 底部操作栏：备用 SAF 小按钮 + 多选确认导入主按钮
+                // 5. 底部操作栏：备用 SAF 小按钮 + 多选确认导入主按钮
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -681,7 +834,6 @@ private fun LocalVideoRow(
                 .padding(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // 多选序号圆圈
             Box(
                 modifier = Modifier
                     .size(24.dp)
@@ -708,7 +860,6 @@ private fun LocalVideoRow(
 
             Spacer(modifier = Modifier.width(8.dp))
 
-            // 视频缩略图 + 时长角标
             Box(
                 modifier = Modifier
                     .size(width = 92.dp, height = 56.dp)
@@ -752,7 +903,6 @@ private fun LocalVideoRow(
 
             Spacer(modifier = Modifier.width(10.dp))
 
-            // 文件名、大小、所属目录
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = item.displayName,
@@ -782,7 +932,6 @@ private fun LocalVideoRow(
                 }
             }
 
-            // 单条秒进按钮（只剪 1 个视频时免两步点击）
             TextButton(
                 onClick = onQuickSingleImport,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)

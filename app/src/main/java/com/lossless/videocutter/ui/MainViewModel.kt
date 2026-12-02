@@ -11,6 +11,7 @@ import com.lossless.videocutter.engine.MediaStoreExporter
 import com.lossless.videocutter.engine.VideoMetadataReader
 import com.lossless.videocutter.engine.VideoThumbnailExtractor
 import com.lossless.videocutter.model.ExportState
+import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import kotlinx.coroutines.CancellationException
@@ -51,7 +52,8 @@ data class MainUiState(
     val undoStack: List<List<VideoSegment>> = emptyList(),
     val redoStack: List<List<VideoSegment>> = emptyList(),
     val exportState: ExportState = ExportState.Idle,
-    val incompatibilityMessage: String? = null,
+    val incompatibilityReports: List<VideoIncompatibilityReport> = emptyList(),
+    val incompatibilityExtraNotes: List<String> = emptyList(),
     val toastMessage: String? = null
 ) {
     val primaryVideoInfo: VideoInfo?
@@ -86,6 +88,7 @@ data class MainUiState(
     val canDelete: Boolean get() = segments.size > 1 && selectedSegmentId != null
     val canMoveLeft: Boolean get() = selectedSegmentIndex > 0
     val canMoveRight: Boolean get() = selectedSegmentIndex >= 0 && selectedSegmentIndex < segments.lastIndex
+    val canReverseOrder: Boolean get() = segments.size > 1
 
     val canSplit: Boolean
         get() {
@@ -155,7 +158,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         currentProjectSessionId = sessionId
 
         loadVideoJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingVideo = true, toastMessage = null, incompatibilityMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isLoadingVideo = true,
+                    toastMessage = null,
+                    incompatibilityReports = emptyList(),
+                    incompatibilityExtraNotes = emptyList()
+                )
+            }
             try {
                 val app = getApplication<Application>()
                 val baseInfo = VideoMetadataReader.read(app, uris.first())
@@ -171,18 +181,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val acceptedSources = mutableListOf(baseInfo)
                 val newSegments = mutableListOf(createFullSegment(baseInfo))
-                val rejectedReasons = mutableListOf<String>()
+                val rejectedReports = mutableListOf<VideoIncompatibilityReport>()
+                val extraNotes = mutableListOf<String>()
 
                 for (i in 1 until uris.size) {
                     val uri = uris[i]
                     val candInfo = runCatching { VideoMetadataReader.read(app, uri) }.getOrNull()
                     if (candInfo == null || candInfo.durationMs <= 0L) {
-                        rejectedReasons.add("• 无法读取视频元数据：$uri")
+                        extraNotes.add("• 无法读取视频元数据：$uri")
                         continue
                     }
                     val check = VideoMetadataReader.checkLosslessMergeCompatibility(baseInfo, candInfo)
                     if (!check.compatible) {
-                        rejectedReasons.add("• 《${candInfo.displayName}》：${check.reasonDetail}")
+                        rejectedReports.add(check.report)
                     } else {
                         if (acceptedSources.none { it.uri == candInfo.uri }) {
                             acceptedSources.add(candInfo)
@@ -196,12 +207,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     totalDurMs >= 15 * 60_000L -> 8f
                     totalDurMs >= 5 * 60_000L -> 14f
                     else -> 24f
-                }
-
-                val incompatMsg = if (rejectedReasons.isNotEmpty()) {
-                    "该视频编码或分辨率与当前视频不一致，无法无损合并：\n\n" + rejectedReasons.joinToString("\n")
-                } else {
-                    null
                 }
 
                 _uiState.update {
@@ -221,7 +226,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         undoStack = emptyList(),
                         redoStack = emptyList(),
                         exportState = ExportState.Idle,
-                        incompatibilityMessage = incompatMsg,
+                        incompatibilityReports = rejectedReports,
+                        incompatibilityExtraNotes = extraNotes,
                         toastMessage = if (newSegments.size > 1) "已导入 ${newSegments.size} 段视频" else null
                     )
                 }
@@ -254,39 +260,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         loadVideoJob?.cancel()
         loadVideoJob = viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingVideo = true, incompatibilityMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isLoadingVideo = true,
+                    incompatibilityReports = emptyList(),
+                    incompatibilityExtraNotes = emptyList()
+                )
+            }
             try {
                 val app = getApplication<Application>()
                 val newlyAcceptedSources = mutableListOf<VideoInfo>()
                 val appendedSegments = mutableListOf<VideoSegment>()
-                val rejectedReasons = mutableListOf<String>()
+                val rejectedReports = mutableListOf<VideoIncompatibilityReport>()
+                val extraNotes = mutableListOf<String>()
 
                 for (uri in uris) {
                     val candInfo = runCatching { VideoMetadataReader.read(app, uri) }.getOrNull()
                     if (candInfo == null || candInfo.durationMs <= 0L) {
-                        rejectedReasons.add("• 无法解析视频文件：$uri")
+                        extraNotes.add("• 无法解析视频文件：$uri")
                         continue
                     }
                     val check = VideoMetadataReader.checkLosslessMergeCompatibility(baseInfo, candInfo)
                     if (!check.compatible) {
-                        rejectedReasons.add("• 《${candInfo.displayName}》：${check.reasonDetail}")
+                        rejectedReports.add(check.report)
                     } else {
                         newlyAcceptedSources.add(candInfo)
                         appendedSegments.add(createFullSegment(candInfo))
                     }
                 }
 
-                val incompatMsg = if (rejectedReasons.isNotEmpty()) {
-                    "该视频编码或分辨率与当前视频不一致，无法无损合并：\n\n" + rejectedReasons.joinToString("\n")
-                } else {
-                    null
-                }
-
                 if (appendedSegments.isEmpty()) {
                     _uiState.update {
                         it.copy(
                             isLoadingVideo = false,
-                            incompatibilityMessage = incompatMsg
+                            incompatibilityReports = rejectedReports,
+                            incompatibilityExtraNotes = extraNotes
                         )
                     }
                     return@launch
@@ -309,7 +317,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         editedPositionMs = prevDuration,
                         undoStack = (state.undoStack + listOf(state.segments)).takeLast(30),
                         redoStack = emptyList(),
-                        incompatibilityMessage = incompatMsg,
+                        incompatibilityReports = rejectedReports,
+                        incompatibilityExtraNotes = extraNotes,
                         toastMessage = "已追加 ${appendedSegments.size} 个视频片段到末尾"
                     )
                 }
@@ -481,6 +490,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         return (idx + 1) to 0L
+    }
+
+    /**
+     * 一键翻转全部已添加片段的拼接排列顺序（仅翻转片段先后顺序，不倒放视频帧，保持 100% 原生无损流复制）。
+     */
+    fun reverseSegmentsOrder() {
+        val state = _uiState.value
+        if (state.segments.size <= 1) return
+
+        val reversed = state.segments.asReversed()
+        _uiState.update {
+            it.copy(
+                segments = reversed,
+                selectedSegmentId = reversed.first().id,
+                editedPositionMs = 0L,
+                undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
+                redoStack = emptyList(),
+                toastMessage = "已翻转全部 ${reversed.size} 段的拼接顺序"
+            )
+        }
     }
 
     fun zoomIn() {
@@ -746,7 +775,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun dismissIncompatibilityDialog() {
-        _uiState.update { it.copy(incompatibilityMessage = null) }
+        _uiState.update {
+            it.copy(
+                incompatibilityReports = emptyList(),
+                incompatibilityExtraNotes = emptyList()
+            )
+        }
     }
 
     fun consumeToast() {

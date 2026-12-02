@@ -137,6 +137,7 @@ fun MainScreen(
 
     var showCoverDialog by remember { mutableStateOf(false) }
     var showLocalPickerDialog by remember { mutableStateOf(false) }
+    var pickerOpenSession by remember { mutableIntStateOf(0) }
     var showExitConfirmDialog by remember { mutableStateOf(false) }
     var isAppendPickerMode by remember { mutableStateOf(false) }
     var permissionVersion by remember { mutableIntStateOf(0) }
@@ -307,6 +308,7 @@ fun MainScreen(
     val openLocalPicker: (appendMode: Boolean) -> Unit = { appendMode ->
         exoPlayer.pause()
         isAppendPickerMode = appendMode
+        pickerOpenSession++
         val (hasAccess, isPartial) = checkVideoReadAccess(context)
         hasVideoReadPermission = hasAccess
         isPartialVideoAccess = isPartial
@@ -347,6 +349,7 @@ fun MainScreen(
                 canDelete = uiState.canDelete,
                 canMoveLeft = uiState.canMoveLeft,
                 canMoveRight = uiState.canMoveRight,
+                canReverseOrder = uiState.canReverseOrder,
                 canExport = uiState.primaryVideoInfo != null &&
                     uiState.segments.isNotEmpty() &&
                     uiState.exportState !is ExportState.Exporting,
@@ -365,6 +368,10 @@ fun MainScreen(
                 onMoveRight = {
                     exoPlayer.pause()
                     viewModel.moveSelectedSegmentRight()
+                },
+                onReverseOrder = {
+                    exoPlayer.pause()
+                    viewModel.reverseSegmentsOrder()
                 },
                 onCoverClick = {
                     exoPlayer.pause()
@@ -631,9 +638,10 @@ fun MainScreen(
         }
     }
 
-    // 应用内本地视频浏览器（支持多选导入 / 追加合并 / 文件夹筛选记忆 / 长按隐藏文件夹）
+    // 应用内本地视频浏览器（每次打开强制刷新 MediaStore / 支持正倒序与按名排序 / 置顶「无损剪辑」目录）
     if (showLocalPickerDialog) {
         LocalVideoPickerDialog(
+            openSessionId = pickerOpenSession,
             isAppendMode = isAppendPickerMode,
             hasPermission = hasVideoReadPermission,
             isPartialAccess = isPartialVideoAccess,
@@ -657,11 +665,11 @@ fun MainScreen(
         )
     }
 
-    // 多视频编码/分辨率不兼容提示弹窗
-    val incompatMsg = uiState.incompatibilityMessage
-    if (!incompatMsg.isNullOrBlank()) {
+    // 多视频不兼容逐项参数对比弹窗
+    if (uiState.incompatibilityReports.isNotEmpty() || uiState.incompatibilityExtraNotes.isNotEmpty()) {
         IncompatibilityAlertDialog(
-            message = incompatMsg,
+            reports = uiState.incompatibilityReports,
+            extraErrorNotes = uiState.incompatibilityExtraNotes,
             onDismiss = viewModel::dismissIncompatibilityDialog
         )
     }

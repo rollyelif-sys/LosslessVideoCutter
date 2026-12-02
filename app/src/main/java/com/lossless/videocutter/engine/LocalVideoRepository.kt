@@ -25,7 +25,8 @@ data class LocalVideoItem(
     val relativePath: String,
     val folderKey: String,
     val dataPath: String,
-    val isMainUserZeroStorage: Boolean
+    val isMainUserZeroStorage: Boolean,
+    val isAppExportedVideo: Boolean
 )
 
 data class LocalVideoQueryResult(
@@ -36,14 +37,14 @@ data class LocalVideoQueryResult(
 
 /**
  * 直接在当前 App 进程中通过 MediaStore 查询本地视频。
- * 当检测到应用运行在独立子空间（userId != 0，如 OriginOS 原子隐私系统 u666/u999）或挂载了非主存储路径时，
- * 自动剔除来自主系统（/storage/emulated/0/）的跨空间视频，仅保留当前独立空间内的视频。
+ * - 不限制 SIZE > 0（避免刚导出尚未异步写完 SIZE 列的新视频被误过滤，SIZE==0 时自动使用 statSize 兜底）。
+ * - 确保本应用导出至 Movies/无损剪辑/ 的视频绝不会被跨空间路径剔除逻辑误伤。
  */
 object LocalVideoRepository {
 
     private const val MAIN_USER_ZERO_PREFIX = "/storage/emulated/0/"
+    const val APP_EXPORT_FOLDER_NAME = MediaStoreExporter.OUTPUT_SUBFOLDER
 
-    // 12MB 内存缩略图缓存（以 KB 为单位），避免本地视频列表上下滑动重复磁盘解码闪烁
     private val thumbnailCache = object : LruCache<Long, Bitmap>(12 * 1024) {
         override fun sizeOf(key: Long, value: Bitmap): Int {
             return (value.allocationByteCount / 1024).coerceAtLeast(1)
@@ -83,11 +84,18 @@ object LocalVideoRepository {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 add(MediaStore.Video.Media.VOLUME_NAME)
                 add(MediaStore.Video.Media.RELATIVE_PATH)
+                add(MediaStore.Video.Media.OWNER_PACKAGE_NAME)
+                add(MediaStore.Video.Media.IS_PENDING)
             }
         }
 
-        val selection = "${MediaStore.Video.Media.SIZE} > 0"
-        val sortOrder = "${MediaStore.Video.Media.DATE_MODIFIED} DESC"
+        // 取消过于严格的 SIZE > 0 条件，允许 SIZE 为 NULL 或 >= 0 的已落盘新视频立即展示
+        val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            "(${MediaStore.Video.Media.IS_PENDING} IS NULL OR ${MediaStore.Video.Media.IS_PENDING} = 0)"
+        } else {
+            null
+        }
+        val sortOrder = "${MediaStore.Video.Media.DATE_MODIFIED} DESC, ${MediaStore.Video.Media._ID} DESC"
 
         val allItems = mutableListOf<LocalVideoItem>()
         context.contentResolver.query(
@@ -106,23 +114,24 @@ object LocalVideoRepository {
             val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
             val volumeCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 cursor.getColumnIndex(MediaStore.Video.Media.VOLUME_NAME)
-            } else {
-                -1
-            }
+            } else -1
             val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
-            } else {
-                -1
-            }
+            } else -1
+            val ownerPkgCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                cursor.getColumnIndex(MediaStore.Video.Media.OWNER_PACKAGE_NAME)
+            } else -1
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idCol)
                 val name = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "未命名视频.mp4"
-                val duration = cursor.getLong(durationCol).coerceAtLeast(0L)
-                val size = cursor.getLong(sizeCol).coerceAtLeast(0L)
-                val modified = cursor.getLong(modifiedCol).coerceAtLeast(0L)
+                val duration = if (!cursor.isNull(durationCol)) cursor.getLong(durationCol).coerceAtLeast(0L) else 0L
+                var size = if (!cursor.isNull(sizeCol)) cursor.getLong(sizeCol).coerceAtLeast(0L) else 0L
+                val modified = if (!cursor.isNull(modifiedCol)) cursor.getLong(modifiedCol).coerceAtLeast(0L) else 0L
                 val dataPath = if (dataCol >= 0) cursor.getString(dataCol).orEmpty() else ""
                 val rawRelPath = if (relPathCol >= 0) cursor.getString(relPathCol).orEmpty() else ""
+                val ownerPkg = if (ownerPkgCol >= 0) cursor.getString(ownerPkgCol).orEmpty() else ""
+
                 val relPath = rawRelPath.trim('/').ifEmpty {
                     dataPath.substringBeforeLast('/', "").substringAfterLast("/0/", "").trim('/')
                 }
@@ -131,14 +140,26 @@ object LocalVideoRepository {
                 val folderKey = if (relPath.isNotBlank()) "$folder|$relPath" else folder
                 val volumeName = if (volumeCol >= 0) cursor.getString(volumeCol).orEmpty() else ""
 
-                val isUserZeroPath = dataPath.startsWith(MAIN_USER_ZERO_PREFIX, ignoreCase = true)
-
                 val itemCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && volumeName.isNotBlank()) {
                     MediaStore.Video.Media.getContentUri(volumeName)
                 } else {
                     MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                 }
                 val uri = ContentUris.withAppendedId(itemCollection, id)
+
+                // 若刚写入的条目 MediaStore 尚未异步填充 SIZE 列，使用底层文件描述符 statSize 兜底读取
+                if (size <= 0L) {
+                    size = runCatching {
+                        context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+                    }.getOrDefault(0L).coerceAtLeast(0L)
+                }
+
+                val isAppExported = folder == APP_EXPORT_FOLDER_NAME ||
+                    relPath.contains(APP_EXPORT_FOLDER_NAME) ||
+                    dataPath.contains("/$APP_EXPORT_FOLDER_NAME/") ||
+                    (ownerPkg.isNotBlank() && ownerPkg == context.packageName)
+
+                val isUserZeroPath = dataPath.startsWith(MAIN_USER_ZERO_PREFIX, ignoreCase = true)
 
                 allItems.add(
                     LocalVideoItem(
@@ -152,25 +173,24 @@ object LocalVideoRepository {
                         relativePath = relPath,
                         folderKey = folderKey,
                         dataPath = dataPath,
-                        isMainUserZeroStorage = isUserZeroPath
+                        isMainUserZeroStorage = isUserZeroPath,
+                        isAppExportedVideo = isAppExported
                     )
                 )
             }
         }
 
-        val nonUserZeroItems = allItems.filter { !it.isMainUserZeroStorage }
+        val nonUserZeroItems = allItems.filter { !it.isMainUserZeroStorage && !it.isAppExportedVideo }
         val hasIsolatedStorageItems = nonUserZeroItems.isNotEmpty()
         val isIsolatedEnvironment = isSecondaryUser || hasIsolatedStorageItems
 
         return@withContext if (excludeMainSystemWhenIsolated && isIsolatedEnvironment) {
-            // 当前处于子空间（如 u666/u999）或存在非 /storage/emulated/0/ 的独立空间视频：
-            // 直接剔除主系统 /storage/emulated/0/ 下的全部视频
-            val kept = if (isSecondaryUser && currentExternalRoot != MAIN_USER_ZERO_PREFIX) {
-                allItems.filter { item ->
-                    item.dataPath.startsWith(currentExternalRoot, ignoreCase = true) || !item.isMainUserZeroStorage
-                }
-            } else {
-                nonUserZeroItems
+            // 始终放行本应用导出到 Movies/无损剪辑/ 的视频，绝不误判剔除
+            val kept = allItems.filter { item ->
+                item.isAppExportedVideo ||
+                    (isSecondaryUser && currentExternalRoot != MAIN_USER_ZERO_PREFIX &&
+                        item.dataPath.startsWith(currentExternalRoot, ignoreCase = true)) ||
+                    !item.isMainUserZeroStorage
             }
             LocalVideoQueryResult(
                 videos = kept,
