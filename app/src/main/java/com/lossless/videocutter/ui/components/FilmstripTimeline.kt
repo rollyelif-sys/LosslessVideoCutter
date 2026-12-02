@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lossless.videocutter.engine.SmartKeyframeResult
 import com.lossless.videocutter.engine.ThumbnailCacheManager
 import com.lossless.videocutter.model.SmartKeyframeLevel
 import com.lossless.videocutter.model.VideoSegment
@@ -83,6 +84,7 @@ private val PlayheadYellow = Color(0xFFFACC15)
 private val SyncMarkerCyan = Color(0xFF38BDF8)
 private val SmartKeyframeAmber = Color(0xFFF59E0B)
 private val NormalKeyframeMuted = Color(0xFF94A3B8)
+private val WaveformMint = Color(0xFF34D399)
 private const val THUMB_TARGET_WIDTH_PX = 280
 private const val THUMB_TARGET_HEIGHT_PX = 280
 private const val THUMB_TILE_ASPECT = 1.1f
@@ -113,8 +115,10 @@ fun FilmstripTimeline(
     losslessSyncHintProvider: () -> LosslessSyncHint?,
     keyframesByUri: Map<Uri, LongArray> = emptyMap(),
     smartKeyframesByUri: Map<Uri, LongArray> = emptyMap(),
+    smartResultsByUri: Map<Uri, SmartKeyframeResult> = emptyMap(),
     smartKeyframeLevel: SmartKeyframeLevel = SmartKeyframeLevel.BALANCED,
     isSmartAnalyzing: Boolean = false,
+    smartAnalyzeProgressPercent: Int = 100,
     smartFilteredCount: Int = 0,
     smartTotalCount: Int = 0,
     snapToKeyframeEnabled: Boolean = true,
@@ -298,6 +302,7 @@ fun FilmstripTimeline(
                     syncHintProvider = losslessSyncHintProvider,
                     smartKeyframeLevel = smartKeyframeLevel,
                     isSmartAnalyzing = isSmartAnalyzing,
+                    smartAnalyzeProgressPercent = smartAnalyzeProgressPercent,
                     smartFilteredCount = smartFilteredCount,
                     smartTotalCount = smartTotalCount,
                     snapToKeyframeEnabled = snapToKeyframeEnabled,
@@ -438,6 +443,7 @@ fun FilmstripTimeline(
                                     } else {
                                         null
                                     },
+                                    smartResult = smartResultsByUri[segment.sourceUri],
                                     renderVersion = thumbRenderVersion,
                                     onClick = { onSelectSegment(segment.id) },
                                     modifier = Modifier
@@ -498,6 +504,7 @@ private fun TimelineAlignmentHeaderBar(
     syncHintProvider: () -> LosslessSyncHint?,
     smartKeyframeLevel: SmartKeyframeLevel,
     isSmartAnalyzing: Boolean,
+    smartAnalyzeProgressPercent: Int,
     smartFilteredCount: Int,
     smartTotalCount: Int,
     snapToKeyframeEnabled: Boolean,
@@ -543,13 +550,13 @@ private fun TimelineAlignmentHeaderBar(
             )
         }
 
-        // 「智能筛帧」轻量动态计数胶囊（如 筛帧:分析中 / 筛帧:均衡 14/186 / 筛帧:精简 6/186 / 筛帧:全部 186）
+        // 「智能场景」实时进度与计数胶囊（如 场景分析 68% / 场景 46/380 / 大转场 12/380 / 全部 380）
         val isSmartActive = smartKeyframeLevel != SmartKeyframeLevel.ALL
         val smartCapsuleText = when {
-            isSmartAnalyzing -> "筛帧:分析中"
-            smartTotalCount > 0 && isSmartActive -> "筛帧:${smartKeyframeLevel.label} $smartFilteredCount/$smartTotalCount"
-            smartTotalCount > 0 -> "筛帧:全部 $smartTotalCount"
-            else -> "筛帧:${smartKeyframeLevel.label}"
+            isSmartAnalyzing -> "场景分析 ${smartAnalyzeProgressPercent}%"
+            smartTotalCount > 0 && isSmartActive -> "${smartKeyframeLevel.label} $smartFilteredCount/$smartTotalCount"
+            smartTotalCount > 0 -> "全部 $smartTotalCount"
+            else -> smartKeyframeLevel.label
         }
         Surface(
             shape = RoundedCornerShape(6.dp),
@@ -782,6 +789,7 @@ private fun ClipThumbnailBlock(
     quantStepMs: Long,
     keyframes: LongArray?,
     smartKeyframes: LongArray?,
+    smartResult: SmartKeyframeResult?,
     renderVersion: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -862,6 +870,54 @@ private fun ClipThumbnailBlock(
                             CrashLogger.recordNonFatal("TimelineDrawImage", t)
                         }
                     }
+                }
+            }
+
+            // 借鉴 LosslessCut：在缩略图底部边缘叠加半透明音轨能量波形条（直观区分人声与安静空镜）
+            val waveform = smartResult?.audioWaveform
+            val wfWindowUs = smartResult?.waveformWindowUs ?: 0L
+            if (waveform != null && waveform.isNotEmpty() && wfWindowUs > 0L && segment.durationUs > 0L) {
+                val wfStartUs = smartResult.waveformStartUs
+                val segStartUs = segment.resolvedStartUs
+                val segDurUs = segment.durationUs.toDouble().coerceAtLeast(1.0)
+                val bandHeight = 20.dp.toPx().coerceAtMost(size.height * 0.34f)
+                val bandTop = size.height - bandHeight
+                val barStepPx = 3.dp.toPx().coerceAtLeast(2f)
+                val barStrokePx = 1.8.dp.toPx().coerceAtLeast(1f)
+                val minBarH = 1.5.dp.toPx()
+                val maxBarH = (bandHeight - 2.dp.toPx()).coerceAtLeast(minBarH)
+
+                // 底层微暗半透明渐变带，确保浅色画面上也能清晰读出音量起伏
+                drawRect(
+                    color = Color(0x52000000),
+                    topLeft = Offset(0f, bandTop),
+                    size = Size(size.width, bandHeight)
+                )
+
+                val waveColor = WaveformMint.copy(alpha = 0.72f)
+                var x = barStepPx * 0.5f
+                while (x < size.width) {
+                    val t0Us = segStartUs + ((x - barStepPx * 0.5f).coerceAtLeast(0f) / size.width.toDouble() * segDurUs).toLong()
+                    val t1Us = segStartUs + ((x + barStepPx * 0.5f).coerceAtMost(size.width) / size.width.toDouble() * segDurUs).toLong()
+                    val rawIdx0 = ((t0Us - wfStartUs) / wfWindowUs).toInt()
+                    val rawIdx1 = ((t1Us - wfStartUs) / wfWindowUs).toInt()
+                    var peak = 0f
+                    if (rawIdx1 >= 0 && rawIdx0 <= waveform.lastIndex) {
+                        val idx0 = rawIdx0.coerceIn(0, waveform.lastIndex)
+                        val idx1 = rawIdx1.coerceIn(idx0, waveform.lastIndex)
+                        for (k in idx0..idx1) {
+                            val v = waveform[k]
+                            if (v > peak) peak = v
+                        }
+                    }
+                    val barH = (minBarH + peak * (maxBarH - minBarH)).coerceIn(minBarH, maxBarH)
+                    drawLine(
+                        color = waveColor,
+                        start = Offset(x, size.height - 1.dp.toPx()),
+                        end = Offset(x, (size.height - 1.dp.toPx() - barH).coerceAtLeast(bandTop)),
+                        strokeWidth = barStrokePx
+                    )
+                    x += barStepPx
                 }
             }
 

@@ -23,16 +23,21 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
- * 智能筛帧结果快照（按档位 O(1) 取出，切换档位零重算）。
- * 注意：balancedSyncUs / compactSyncUs 均严格返回绝对阈值筛选后的真实列表（哪怕全片静止为 0 帧，也绝不回退全量）。
+ * 智能场景检测与音频波形结果快照（按档位 O(1) 取出，切换档位零重算）：
+ * - [allSyncUs]：完整无损关键帧时间戳列表；
+ * - [balancedSyncUs]：「智能场景」档位识别出的场景转场与明显动作点；
+ * - [compactSyncUs]：「仅大转场」档位识别出的高置信度硬切转场点；
+ * - [audioWaveform]：归一化到 0f..1f 的音轨能量波形包络（每个元素代表 [waveformWindowUs] 微秒窗口），供时间轴直接绘制。
  */
 data class SmartKeyframeResult(
     val allSyncUs: LongArray,
     val balancedSyncUs: LongArray,
-    val compactSyncUs: LongArray
+    val compactSyncUs: LongArray,
+    val audioWaveform: FloatArray = FloatArray(0),
+    val waveformStartUs: Long = 0L,
+    val waveformWindowUs: Long = 200_000L
 ) {
     fun forLevel(level: SmartKeyframeLevel): LongArray = when (level) {
         SmartKeyframeLevel.BALANCED -> balancedSyncUs
@@ -42,52 +47,53 @@ data class SmartKeyframeResult(
 }
 
 /**
- * 100% 纯本地轻量级智能筛帧分析器（零外部 AI 模型依赖、不增包体）：
- * 1. 极速采样：优先复用 ThumbnailCacheManager 已解码缩略图，缺失帧最多抽 80 个均匀采样点（64×36），4K 视频 1~3 秒完成；
- * 2. 4×4 = 16 分块局部动作检测：取相邻帧变化最大的前 3 个网格平均分，80% 画面静止也能敏锐捕捉角落动静；
- * 3. 全局色彩直方图突变：识别硬切转场并赋予高权重；
- * 4. 音频能量突变加分：零拷贝 200ms 窗口包大小包络检测声音突增；
- * 5. 绝对阈值 + 动作起止双保留（0.8s 冷却）：彻底抛弃固定比例截断，同时保留动作入点与回归静止的出点。
+ * 融合 PySceneDetect (AdaptiveDetector) 与 LosslessCut 工作流的纯本地场景检测引擎：
+ * 1. 零抽样妥协：对 allSyncUs 中的每一个无损关键帧逐一抽取 96×54 缩略图进行全量比对，绝不跳帧；
+ * 2. HSV 三通道（H权重1.2 / S权重1.0 / V权重1.0）+ 4×4 局部 Top-3 网格 + MP4 I 帧体积突变比融合评分；
+ * 3. 前后各 4 帧滑动窗口自适应基线 rollingMean（保底 4.0f）与 adaptiveRatio，彻底解决镜头慢移误报；
+ * 4. 零拷贝音轨能量包络扫描：同时生成时间轴声音波形条，并在声音突增处前向吸附关键帧降低转场门槛。
  */
 object SmartKeyframeAnalyzer {
 
-    private const val SAMPLE_WIDTH = 64
-    private const val SAMPLE_HEIGHT = 36
+    private const val SAMPLE_WIDTH = 96
+    private const val SAMPLE_HEIGHT = 54
     private const val GRID_COLS = 4
     private const val GRID_ROWS = 4
     private const val GRID_COUNT = GRID_COLS * GRID_ROWS // 16 网格
-    private const val TOP_K_CELLS = 3                    // 取变化最大的前 3 个网格
+    private const val TOP_K_CELLS = 3
 
-    private const val LUMA_BINS = 16
-    private const val COLOR_BINS = 8                     // R/G/B 各 8 bin
-    private const val TOTAL_HIST_BINS = LUMA_BINS + COLOR_BINS * 3 // 40 bin
+    private const val ROLLING_HALF_WINDOW = 4            // 前后各 4 帧（共 8 帧邻域）
+    private const val ROLLING_MEAN_FLOOR = 4.0f          // 局部基线最低保底 4.0f 防除零
+    private const val COOLDOWN_WINDOW_US = 800_000L      // 转场最小间隔 0.8s
 
-    private const val MAX_VISUAL_SAMPLES = 80            // 最多 80 采样点，确保 4K 1~3 秒完成
-    private const val COOLDOWN_WINDOW_US = 800_000L      // 0.8s 冷却窗口
+    // PySceneDetect AdaptiveDetector 校准判定门槛
+    private const val SCENE_ADAPTIVE_RATIO = 2.6f
+    private const val SCENE_MIN_RAW_SCORE = 14.0f
+    private const val MAJOR_CUT_ADAPTIVE_RATIO = 3.8f
+    private const val MAJOR_CUT_MIN_RAW_SCORE = 22.0f
+    private const val AUDIO_SPIKE_ADAPTIVE_RATIO = 1.8f
+
     private const val AUDIO_WINDOW_US = 200_000L         // 200ms 音频包络窗口
-    private const val MAX_AUDIO_PACKETS = 120_000
-
-    // 绝对变化阈值（拉大均衡与精简档位反差，专治大段静止画面）
-    private const val BALANCED_BASE_THRESHOLD = 0.095f
-    private const val COMPACT_BASE_THRESHOLD = 0.195f
+    private const val MAX_AUDIO_PACKETS = 2_000_000
 
     private val analyzeSemaphore = Semaphore(permits = 1)
     private val cache = ConcurrentHashMap<String, SmartKeyframeResult>()
 
-    private class FrameFeature(
-        val r: ByteArray,
-        val g: ByteArray,
-        val b: ByteArray,
-        val y: ByteArray,
-        val cellMeanY: FloatArray,
-        val cellMeanR: FloatArray,
-        val cellMeanG: FloatArray,
-        val cellMeanB: FloatArray,
-        val colorHist: FloatArray
+    private class HsvFrameBuffer(
+        val h: ByteArray, // 0..255（由 0..360° 归一化）
+        val s: ByteArray, // 0..255
+        val v: ByteArray  // 0..255
+    )
+
+    private data class AudioScanResult(
+        val spikeFlags: BooleanArray,
+        val waveform: FloatArray,
+        val startUs: Long,
+        val windowUs: Long
     )
 
     private fun buildKey(uri: Uri, fileSize: Long, lastModified: Long): String {
-        return "v2|$uri|$fileSize|$lastModified"
+        return "pyscene_v3|$uri|$fileSize|$lastModified"
     }
 
     fun getCached(uri: Uri, fileSize: Long, lastModified: Long): SmartKeyframeResult? {
@@ -100,135 +106,128 @@ object SmartKeyframeAnalyzer {
         fileSize: Long,
         lastModified: Long,
         allSyncUs: LongArray,
-        isScrubbingFlow: StateFlow<Boolean>
+        sampleSizes: LongArray = LongArray(0),
+        isScrubbingFlow: StateFlow<Boolean>,
+        onProgress: (Float) -> Unit = {}
     ): SmartKeyframeResult = withContext(Dispatchers.IO) {
         if (allSyncUs.size <= 1) {
-            return@withContext SmartKeyframeResult(allSyncUs, allSyncUs, allSyncUs)
+            onProgress(1f)
+            return@withContext SmartKeyframeResult(allSyncUs, LongArray(0), LongArray(0))
         }
         val key = buildKey(uri, fileSize, lastModified)
-        cache[key]?.let { return@withContext it }
+        cache[key]?.let {
+            onProgress(1f)
+            return@withContext it
+        }
 
         val appCtx = context.applicationContext
         analyzeSemaphore.withPermit {
-            cache[key]?.let { return@withPermit it }
-
-            val candidateSyncUs = selectUniformCandidates(allSyncUs, MAX_VISUAL_SAMPLES)
-            val localScores = FloatArray(candidateSyncUs.size)
-            val histScores = FloatArray(candidateSyncUs.size)
-            val audioBonus = FloatArray(candidateSyncUs.size)
-
-            // 1. 4×4 分块局部动作 + 全局色彩直方图变化评分（优先复用缩略图缓存）
-            computeVisualScores(
-                context = appCtx,
-                uri = uri,
-                candidateSyncUs = candidateSyncUs,
-                localScoresOut = localScores,
-                histScoresOut = histScores,
-                isScrubbingFlow = isScrubbingFlow
-            )
-
-            // 2. 音频能量突变辅助加分（零拷贝包大小包络）
-            computeAudioEnergyBonus(
-                context = appCtx,
-                uri = uri,
-                candidateSyncUs = candidateSyncUs,
-                audioBonusOut = audioBonus
-            )
-
-            // 3. 合成每帧综合变化分（局部高动作 + 全局硬切高权重 + 音频突变）
-            val combinedScores = FloatArray(candidateSyncUs.size) { i ->
-                val local = localScores[i]
-                val hist = histScores[i]
-                val visual = max(local * 1.15f, hist * 1.40f) + 0.28f * min(local, hist)
-                visual + audioBonus[i]
+            cache[key]?.let {
+                onProgress(1f)
+                return@withPermit it
             }
 
-            // 估算静态底噪（取低分位中位数并限幅，避免低照度传感器微噪误触发）
-            val noiseFloor = estimateNoiseFloor(combinedScores)
-            val balancedThreshold = max(BALANCED_BASE_THRESHOLD, noiseFloor * 1.8f + 0.055f)
-            val compactThreshold = max(COMPACT_BASE_THRESHOLD, noiseFloor * 2.6f + 0.135f)
+            val n = allSyncUs.size
+            val visualDeltas = FloatArray(n)
 
-            // 4. 按绝对阈值 + 动作起止双保留 + 0.8s 冷却筛选均衡/精简两档
-            val balanced = selectByAbsoluteThresholdWithStartEnd(
-                candidateSyncUs = candidateSyncUs,
-                scores = combinedScores,
-                threshold = balancedThreshold,
-                peakMultiplier = 1.45f
+            // 1. 全量逐关键帧 96×54 HSV 三通道 + 4×4 局部 Top-3 网格比对（绝不跳帧抽样）
+            computeFullKeyframeVisualDeltas(
+                context = appCtx,
+                uri = uri,
+                allSyncUs = allSyncUs,
+                visualDeltasOut = visualDeltas,
+                isScrubbingFlow = isScrubbingFlow,
+                onProgress = { visualProg ->
+                    // 视觉扫描占总进度 0..90%
+                    onProgress((visualProg * 0.90f).coerceIn(0f, 0.90f))
+                }
             )
-            val compact = selectByAbsoluteThresholdWithStartEnd(
-                candidateSyncUs = candidateSyncUs,
-                scores = combinedScores,
-                threshold = compactThreshold,
-                peakMultiplier = 1.60f
+
+            // 2. 融合 MP4 I 帧体积突变比：rawScore = visualDelta * (0.7f + 0.3f * sizeRatio)
+            val rawScores = computeRawScoresWithPacketSize(visualDeltas, sampleSizes)
+
+            // 3. 零拷贝音轨能量包络扫描：同步产出时间轴波形条 + 声音突变关键帧标记
+            val audioScan = scanAudioEnvelopeAndSpikes(
+                context = appCtx,
+                uri = uri,
+                allSyncUs = allSyncUs
+            )
+            onProgress(0.96f)
+
+            // 4. PySceneDetect AdaptiveDetector 自适应滑动窗口比值判定
+            val balanced = selectAdaptiveScenes(
+                allSyncUs = allSyncUs,
+                rawScores = rawScores,
+                audioSpikeFlags = audioScan.spikeFlags,
+                minAdaptiveRatio = SCENE_ADAPTIVE_RATIO,
+                minRawScore = SCENE_MIN_RAW_SCORE,
+                allowAudioBoost = true
+            )
+            val compact = selectAdaptiveScenes(
+                allSyncUs = allSyncUs,
+                rawScores = rawScores,
+                audioSpikeFlags = audioScan.spikeFlags,
+                minAdaptiveRatio = MAJOR_CUT_ADAPTIVE_RATIO,
+                minRawScore = MAJOR_CUT_MIN_RAW_SCORE,
+                allowAudioBoost = false
             )
 
             val result = SmartKeyframeResult(
                 allSyncUs = allSyncUs,
                 balancedSyncUs = balanced,
-                compactSyncUs = compact
+                compactSyncUs = compact,
+                audioWaveform = audioScan.waveform,
+                waveformStartUs = audioScan.startUs,
+                waveformWindowUs = audioScan.windowUs
             )
             cache[key] = result
+            onProgress(1f)
             result
         }
     }
 
-    private fun selectUniformCandidates(allSyncUs: LongArray, maxSamples: Int): LongArray {
-        if (allSyncUs.size <= maxSamples) return allSyncUs
-        val out = LongArray(maxSamples)
-        val step = (allSyncUs.size - 1).toDouble() / (maxSamples - 1).toDouble()
-        for (i in 0 until maxSamples) {
-            val idx = (i * step).roundToInt().coerceIn(0, allSyncUs.lastIndex)
-            out[i] = allSyncUs[idx]
-        }
-        return out
-    }
-
-    private suspend fun computeVisualScores(
+    /**
+     * 对 allSyncUs 中的每一个关键帧全量抽取 96×54 缩略图计算 HSV 三通道 + 4×4 网格局部动作分。
+     */
+    private suspend fun computeFullKeyframeVisualDeltas(
         context: Context,
         uri: Uri,
-        candidateSyncUs: LongArray,
-        localScoresOut: FloatArray,
-        histScoresOut: FloatArray,
-        isScrubbingFlow: StateFlow<Boolean>
+        allSyncUs: LongArray,
+        visualDeltasOut: FloatArray,
+        isScrubbingFlow: StateFlow<Boolean>,
+        onProgress: (Float) -> Unit
     ) {
         var retriever: MediaMetadataRetriever? = null
-        var prevFeature: FrameFeature? = null
+        var prevFrame: HsvFrameBuffer? = null
         val pixelBuf = IntArray(SAMPLE_WIDTH * SAMPLE_HEIGHT)
-
-        // 预计算缓存复用容差：根据相邻候选帧间隔动态收缩，防止错复用过远帧
-        val avgGapMs = if (candidateSyncUs.size >= 2) {
-            ((candidateSyncUs.last() - candidateSyncUs.first()) / 1000L / (candidateSyncUs.size - 1))
-                .coerceIn(150L, 650L)
-        } else {
-            400L
-        }
-        val reuseToleranceMs = (avgGapMs * 0.45).toLong().coerceIn(120L, 450L)
+        val total = allSyncUs.size.coerceAtLeast(1)
+        var lastReportedPercent = -1
 
         try {
-            for (i in candidateSyncUs.indices) {
+            for (i in allSyncUs.indices) {
                 currentCoroutineContext().ensureActive()
                 if (isScrubbingFlow.value) {
                     isScrubbingFlow.first { !it }
                 }
                 currentCoroutineContext().ensureActive()
 
-                val syncUs = candidateSyncUs[i]
+                val syncUs = allSyncUs[i]
                 val syncMs = (syncUs / 1000L).coerceAtLeast(0L)
 
                 var tinyBmp: Bitmap? = null
                 var shouldRecycleTiny = false
 
-                // 优先复用 ThumbnailCacheManager 中已解码的缩略图（零硬件解码器开销）
+                // 仅在极窄容差（<= 40ms，精确命中同一关键帧）时复用缓存，确保零错帧、零漏转场
                 val cachedPair = ThumbnailCacheManager.findNearestCachedBitmap(
                     context = context,
                     uri = uri,
                     targetTimeMs = syncMs,
-                    toleranceMs = reuseToleranceMs
+                    toleranceMs = 40L
                 )
                 if (cachedPair != null) {
                     val (cachedBmp, recycleCached) = cachedPair
                     try {
-                        val prepared = toTinySoftwareBitmap(cachedBmp, recycleSource = recycleCached)
+                        val prepared = toSampleSoftwareBitmap(cachedBmp, recycleSource = recycleCached)
                         if (prepared != null) {
                             tinyBmp = prepared.first
                             shouldRecycleTiny = prepared.second
@@ -238,29 +237,37 @@ object SmartKeyframeAnalyzer {
                     }
                 }
 
-                // 未命中缩略图缓存时，按需初始化复用的 MediaMetadataRetriever 极速抽 64×36 帧
                 if (tinyBmp == null) {
                     val activeRetriever = retriever ?: MediaMetadataRetriever().apply {
                         setDataSource(context, uri)
                         retriever = this
                     }
-                    tinyBmp = decodeTinyFrame(activeRetriever, syncUs)
+                    tinyBmp = decodeSampleFrame(activeRetriever, syncUs)
                     shouldRecycleTiny = tinyBmp != null
                 }
 
-                val bmp = tinyBmp ?: continue
-                try {
-                    val curFeature = extractFrameFeature(bmp, pixelBuf) ?: continue
-                    val prev = prevFeature
-                    if (prev != null) {
-                        localScoresOut[i] = computeTop3GridDiff(prev, curFeature)
-                        histScoresOut[i] = computeColorHistDiff(prev.colorHist, curFeature.colorHist)
+                val bmp = tinyBmp
+                if (bmp != null) {
+                    try {
+                        val curFrame = extractHsvFrame(bmp, pixelBuf)
+                        if (curFrame != null) {
+                            val prev = prevFrame
+                            if (prev != null) {
+                                visualDeltasOut[i] = computeVisualDelta(prev, curFrame)
+                            }
+                            prevFrame = curFrame
+                        }
+                    } finally {
+                        if (shouldRecycleTiny) {
+                            runCatching { bmp.recycle() }
+                        }
                     }
-                    prevFeature = curFeature
-                } finally {
-                    if (shouldRecycleTiny) {
-                        runCatching { bmp.recycle() }
-                    }
+                }
+
+                val pct = ((i + 1) * 100) / total
+                if (pct != lastReportedPercent) {
+                    lastReportedPercent = pct
+                    onProgress((i + 1).toFloat() / total.toFloat())
                 }
             }
         } catch (ce: CancellationException) {
@@ -272,11 +279,7 @@ object SmartKeyframeAnalyzer {
         }
     }
 
-    /**
-     * 将任意尺寸/格式的缓存缩略图安全缩放为 64×36 软件可读 Bitmap。
-     * 注意：若 recycleSource == false，绝不回收原始共享缓存图。
-     */
-    private fun toTinySoftwareBitmap(src: Bitmap, recycleSource: Boolean): Pair<Bitmap, Boolean>? {
+    private fun toSampleSoftwareBitmap(src: Bitmap, recycleSource: Boolean): Pair<Bitmap, Boolean>? {
         if (src.isRecycled || src.width <= 0 || src.height <= 0) return null
         val isHw = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && src.config == Bitmap.Config.HARDWARE
         if (!isHw && src.width == SAMPLE_WIDTH && src.height == SAMPLE_HEIGHT) {
@@ -297,7 +300,7 @@ object SmartKeyframeAnalyzer {
         return Pair(scaled, scaled !== src || recycleSource)
     }
 
-    private fun decodeTinyFrame(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
+    private fun decodeSampleFrame(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
         return runCatching {
             val safeUs = timeUs.coerceAtLeast(0L)
             val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -318,22 +321,18 @@ object SmartKeyframeAnalyzer {
                 }
             } ?: return@runCatching null
 
-            val prepared = toTinySoftwareBitmap(raw, recycleSource = true)
-            prepared?.first
+            toSampleSoftwareBitmap(raw, recycleSource = true)?.first
         }.getOrNull()
     }
 
-    private fun extractFrameFeature(bmp: Bitmap, pixelBuf: IntArray): FrameFeature? {
+    /**
+     * 将 96×54 RGB 位图转换为归一化 HSV 缓冲（H: 0..255, S: 0..255, V: 0..255）。
+     */
+    private fun extractHsvFrame(bmp: Bitmap, pixelBuf: IntArray): HsvFrameBuffer? {
         if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return null
-        val w = bmp.width.coerceAtMost(SAMPLE_WIDTH)
-        val h = bmp.height.coerceAtMost(SAMPLE_HEIGHT)
-        val pixelCount = w * h
-        if (pixelCount <= 0) return null
-
-        // 若实际尺寸略小于 64×36，统一缩放到固定 64×36 保证相邻帧网格对齐
         val alignedBmp: Bitmap
         val needRecycleAligned: Boolean
-        if (w != SAMPLE_WIDTH || h != SAMPLE_HEIGHT) {
+        if (bmp.width != SAMPLE_WIDTH || bmp.height != SAMPLE_HEIGHT) {
             alignedBmp = Bitmap.createScaledBitmap(bmp, SAMPLE_WIDTH, SAMPLE_HEIGHT, false)
             needRecycleAligned = alignedBmp !== bmp
         } else {
@@ -344,76 +343,40 @@ object SmartKeyframeAnalyzer {
         return try {
             alignedBmp.getPixels(pixelBuf, 0, SAMPLE_WIDTH, 0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT)
             val totalPixels = SAMPLE_WIDTH * SAMPLE_HEIGHT
-            val rArr = ByteArray(totalPixels)
-            val gArr = ByteArray(totalPixels)
-            val bArr = ByteArray(totalPixels)
-            val yArr = ByteArray(totalPixels)
+            val hArr = ByteArray(totalPixels)
+            val sArr = ByteArray(totalPixels)
+            val vArr = ByteArray(totalPixels)
 
-            val cellSumY = FloatArray(GRID_COUNT)
-            val cellSumR = FloatArray(GRID_COUNT)
-            val cellSumG = FloatArray(GRID_COUNT)
-            val cellSumB = FloatArray(GRID_COUNT)
-            val cellCounts = IntArray(GRID_COUNT)
+            for (i in 0 until totalPixels) {
+                val c = pixelBuf[i]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
 
-            val hist = FloatArray(TOTAL_HIST_BINS)
-            val invTotal = 1f / totalPixels.toFloat()
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                val delta = maxC - minC
 
-            for (py in 0 until SAMPLE_HEIGHT) {
-                val gy = (py * GRID_ROWS) / SAMPLE_HEIGHT
-                val rowOffset = py * SAMPLE_WIDTH
-                for (px in 0 until SAMPLE_WIDTH) {
-                    val gx = (px * GRID_COLS) / SAMPLE_WIDTH
-                    val cellIdx = gy * GRID_COLS + gx
-                    val idx = rowOffset + px
-
-                    val c = pixelBuf[idx]
-                    val r = (c shr 16) and 0xFF
-                    val g = (c shr 8) and 0xFF
-                    val b = c and 0xFF
-                    val y = ((r * 77 + g * 150 + b * 29) shr 8) and 0xFF
-
-                    rArr[idx] = r.toByte()
-                    gArr[idx] = g.toByte()
-                    bArr[idx] = b.toByte()
-                    yArr[idx] = y.toByte()
-
-                    cellSumY[cellIdx] += y
-                    cellSumR[cellIdx] += r
-                    cellSumG[cellIdx] += g
-                    cellSumB[cellIdx] += b
-                    cellCounts[cellIdx]++
-
-                    // 全局直方图：16-bin 亮度 + 8-bin R/G/B
-                    hist[(y shr 4).coerceIn(0, LUMA_BINS - 1)] += invTotal
-                    hist[LUMA_BINS + (r shr 5).coerceIn(0, COLOR_BINS - 1)] += invTotal
-                    hist[LUMA_BINS + COLOR_BINS + (g shr 5).coerceIn(0, COLOR_BINS - 1)] += invTotal
-                    hist[LUMA_BINS + COLOR_BINS * 2 + (b shr 5).coerceIn(0, COLOR_BINS - 1)] += invTotal
+                val v = maxC
+                val s = if (maxC == 0) 0 else (delta * 255) / maxC
+                val h = if (delta == 0) {
+                    0
+                } else {
+                    val rawDeg = when (maxC) {
+                        r -> 60f * (((g - b).toFloat() / delta.toFloat()) % 6f)
+                        g -> 60f * (((b - r).toFloat() / delta.toFloat()) + 2f)
+                        else -> 60f * (((r - g).toFloat() / delta.toFloat()) + 4f)
+                    }
+                    val normDeg = if (rawDeg < 0f) rawDeg + 360f else rawDeg
+                    ((normDeg / 360f) * 255f).toInt().coerceIn(0, 255)
                 }
+
+                hArr[i] = h.toByte()
+                sArr[i] = s.toByte()
+                vArr[i] = v.toByte()
             }
 
-            val cellMeanY = FloatArray(GRID_COUNT)
-            val cellMeanR = FloatArray(GRID_COUNT)
-            val cellMeanG = FloatArray(GRID_COUNT)
-            val cellMeanB = FloatArray(GRID_COUNT)
-            for (cIdx in 0 until GRID_COUNT) {
-                val cnt = cellCounts[cIdx].coerceAtLeast(1).toFloat()
-                cellMeanY[cIdx] = cellSumY[cIdx] / cnt
-                cellMeanR[cIdx] = cellSumR[cIdx] / cnt
-                cellMeanG[cIdx] = cellSumG[cIdx] / cnt
-                cellMeanB[cIdx] = cellSumB[cIdx] / cnt
-            }
-
-            FrameFeature(
-                r = rArr,
-                g = gArr,
-                b = bArr,
-                y = yArr,
-                cellMeanY = cellMeanY,
-                cellMeanR = cellMeanR,
-                cellMeanG = cellMeanG,
-                cellMeanB = cellMeanB,
-                colorHist = hist
-            )
+            HsvFrameBuffer(h = hArr, s = sArr, v = vArr)
         } finally {
             if (needRecycleAligned) {
                 runCatching { alignedBmp.recycle() }
@@ -422,12 +385,19 @@ object SmartKeyframeAnalyzer {
     }
 
     /**
-     * 4×4 = 16 分块局部变化检测：
-     * 综合每个网格内的像素级亮度/色彩 MAD 与网格均值色差，取变化最大的前 3 个网格平均分。
+     * 计算相邻关键帧的视觉综合变化分（0..255 尺度）：
+     * - hsvDelta：全图 HSV 平均绝对差（H 权重 1.2，S 权重 1.0，V 权重 1.0，色相取环形最短距离）；
+     * - localPeakDelta：4×4 = 16 网格中变化最剧烈的前 3 个网格局部动作平均分；
+     * - visualDelta = hsvDelta * 0.7f + localPeakDelta * 0.3f。
      */
-    private fun computeTop3GridDiff(prev: FrameFeature, cur: FrameFeature): Float {
-        val cellPixelDiffSum = FloatArray(GRID_COUNT)
-        val cellPixelCount = IntArray(GRID_COUNT)
+    private fun computeVisualDelta(prev: HsvFrameBuffer, cur: HsvFrameBuffer): Float {
+        val totalPixels = SAMPLE_WIDTH * SAMPLE_HEIGHT
+        var sumDH = 0L
+        var sumDS = 0L
+        var sumDV = 0L
+
+        val cellDeltaSum = FloatArray(GRID_COUNT)
+        val cellCounts = IntArray(GRID_COUNT)
 
         for (py in 0 until SAMPLE_HEIGHT) {
             val gy = (py * GRID_ROWS) / SAMPLE_HEIGHT
@@ -437,64 +407,146 @@ object SmartKeyframeAnalyzer {
                 val cellIdx = gy * GRID_COLS + gx
                 val idx = rowOffset + px
 
-                val dy = abs((cur.y[idx].toInt() and 0xFF) - (prev.y[idx].toInt() and 0xFF))
-                val dr = abs((cur.r[idx].toInt() and 0xFF) - (prev.r[idx].toInt() and 0xFF))
-                val dg = abs((cur.g[idx].toInt() and 0xFF) - (prev.g[idx].toInt() and 0xFF))
-                val db = abs((cur.b[idx].toInt() and 0xFF) - (prev.b[idx].toInt() and 0xFF))
-                val rgbDiff = (dr + dg + db) * (1f / 3f)
+                val rawDH = abs((cur.h[idx].toInt() and 0xFF) - (prev.h[idx].toInt() and 0xFF))
+                val dH = min(rawDH, 255 - rawDH)
+                val dS = abs((cur.s[idx].toInt() and 0xFF) - (prev.s[idx].toInt() and 0xFF))
+                val dV = abs((cur.v[idx].toInt() and 0xFF) - (prev.v[idx].toInt() and 0xFF))
 
-                cellPixelDiffSum[cellIdx] += (0.55f * dy + 0.45f * rgbDiff) / 255f
-                cellPixelCount[cellIdx]++
+                sumDH += dH
+                sumDS += dS
+                sumDV += dV
+
+                val weightedPixelDelta = (1.2f * dH + 1.0f * dS + 1.0f * dV) / 3.2f
+                cellDeltaSum[cellIdx] += weightedPixelDelta
+                cellCounts[cellIdx]++
             }
         }
 
-        val cellScores = FloatArray(GRID_COUNT)
-        for (cIdx in 0 until GRID_COUNT) {
-            val cnt = cellPixelCount[cIdx].coerceAtLeast(1).toFloat()
-            val pixelMad = cellPixelDiffSum[cIdx] / cnt
-            val meanYDiff = abs(cur.cellMeanY[cIdx] - prev.cellMeanY[cIdx]) / 255f
-            val meanRgbDiff = (
-                abs(cur.cellMeanR[cIdx] - prev.cellMeanR[cIdx]) +
-                    abs(cur.cellMeanG[cIdx] - prev.cellMeanG[cIdx]) +
-                    abs(cur.cellMeanB[cIdx] - prev.cellMeanB[cIdx])
-                ) / (3f * 255f)
-            val meanDiff = 0.55f * meanYDiff + 0.45f * meanRgbDiff
-            cellScores[cIdx] = (0.65f * pixelMad + 0.35f * meanDiff).coerceIn(0f, 1f)
-        }
+        val invTotal = 1f / totalPixels.toFloat()
+        val meanDH = sumDH * invTotal
+        val meanDS = sumDS * invTotal
+        val meanDV = sumDV * invTotal
+        val hsvDelta = (1.2f * meanDH + 1.0f * meanDS + 1.0f * meanDV) / 3.2f
 
-        Arrays.sort(cellScores)
-        var topSum = 0f
+        val cellMeans = FloatArray(GRID_COUNT)
+        for (c in 0 until GRID_COUNT) {
+            cellMeans[c] = cellDeltaSum[c] / cellCounts[c].coerceAtLeast(1).toFloat()
+        }
+        Arrays.sort(cellMeans)
+        var top3Sum = 0f
         for (k in 0 until TOP_K_CELLS) {
-            topSum += cellScores[GRID_COUNT - 1 - k]
+            top3Sum += cellMeans[GRID_COUNT - 1 - k]
         }
-        return (topSum / TOP_K_CELLS.toFloat()).coerceIn(0f, 1f)
+        val localPeakDelta = top3Sum / TOP_K_CELLS.toFloat()
+
+        return hsvDelta * 0.7f + localPeakDelta * 0.3f
     }
 
     /**
-     * 全局色彩直方图 L1 差异（4 组归一化直方图平均，范围 0..1）。
+     * 叠加 MP4 I 帧体积突变比：
+     * sizeRatio = (currentSampleSize / localAvgSampleSize).coerceIn(0.8f, 2.0f)
+     * rawScore = visualDelta * (0.7f + 0.3f * sizeRatio)
      */
-    private fun computeColorHistDiff(prevHist: FloatArray, curHist: FloatArray): Float {
-        var l1Sum = 0f
-        for (i in 0 until TOTAL_HIST_BINS) {
-            l1Sum += abs(curHist[i] - prevHist[i])
+    private fun computeRawScoresWithPacketSize(
+        visualDeltas: FloatArray,
+        sampleSizes: LongArray
+    ): FloatArray {
+        val n = visualDeltas.size
+        val out = FloatArray(n)
+        val hasValidSizes = sampleSizes.size == n && sampleSizes.any { it > 0L }
+
+        for (i in 0 until n) {
+            val sizeRatio = if (hasValidSizes && sampleSizes[i] > 0L) {
+                var sum = 0.0
+                var count = 0
+                val lo = (i - ROLLING_HALF_WINDOW).coerceAtLeast(0)
+                val hi = (i + ROLLING_HALF_WINDOW).coerceAtMost(n - 1)
+                for (j in lo..hi) {
+                    if (j != i && sampleSizes[j] > 0L) {
+                        sum += sampleSizes[j].toDouble()
+                        count++
+                    }
+                }
+                if (count > 0 && sum > 0.0) {
+                    val localAvg = sum / count.toDouble()
+                    (sampleSizes[i].toDouble() / localAvg).toFloat().coerceIn(0.8f, 2.0f)
+                } else {
+                    1.0f
+                }
+            } else {
+                1.0f
+            }
+            out[i] = visualDeltas[i] * (0.7f + 0.3f * sizeRatio)
         }
-        // 共 4 组独立归一化直方图，每组最大 L1 为 2.0，总最大值为 8.0
-        return (l1Sum / 8f).coerceIn(0f, 1f)
+        return out
     }
 
     /**
-     * 轻量音频能量突变检测：零拷贝统计 200ms 窗口内音频包字节大小包络，
-     * 识别静音转说话或声音突变点，前向吸附到最近候选关键帧追加高能加分。
+     * PySceneDetect AdaptiveDetector 自适应滑动窗口比值判定：
+     * - 前后各 4 帧（共 8 帧邻域，不含自身）均值作为局部基线 rollingMean（最低保底 4.0f）；
+     * - adaptiveRatio = rawScore / rollingMean；
+     * - 满足阈值且距上一已选转场 >= 0.8s 才入选；命中音频能量突变时降低门槛至 adaptiveRatio >= 1.8f。
      */
-    private suspend fun computeAudioEnergyBonus(
+    private fun selectAdaptiveScenes(
+        allSyncUs: LongArray,
+        rawScores: FloatArray,
+        audioSpikeFlags: BooleanArray,
+        minAdaptiveRatio: Float,
+        minRawScore: Float,
+        allowAudioBoost: Boolean
+    ): LongArray {
+        val n = allSyncUs.size
+        if (n <= 1) return LongArray(0)
+
+        val picked = ArrayList<Long>(64)
+
+        for (i in 1 until n) {
+            var sum = 0f
+            var count = 0
+            val lo = (i - ROLLING_HALF_WINDOW).coerceAtLeast(0)
+            val hi = (i + ROLLING_HALF_WINDOW).coerceAtMost(n - 1)
+            for (j in lo..hi) {
+                if (j != i) {
+                    sum += rawScores[j]
+                    count++
+                }
+            }
+            val rollingMean = max(if (count > 0) sum / count.toFloat() else 0f, ROLLING_MEAN_FLOOR)
+            val score = rawScores[i]
+            val adaptiveRatio = score / rollingMean
+
+            val isVisualCut = adaptiveRatio >= minAdaptiveRatio && score >= minRawScore
+            val isAudioAssistedCut = allowAudioBoost &&
+                i < audioSpikeFlags.size &&
+                audioSpikeFlags[i] &&
+                adaptiveRatio >= AUDIO_SPIKE_ADAPTIVE_RATIO
+
+            if (isVisualCut || isAudioAssistedCut) {
+                val syncUs = allSyncUs[i]
+                if (picked.isEmpty() || syncUs - picked.last() >= COOLDOWN_WINDOW_US) {
+                    picked.add(syncUs)
+                }
+            }
+        }
+
+        return picked.toLongArray()
+    }
+
+    /**
+     * 零拷贝音轨能量包络扫描：
+     * 1. 按 200ms 窗口累计音频包字节大小，用 P95 分位归一化生成 0..1 波形条（供给时间轴直接绘制）；
+     * 2. 识别静音转说话 / 声音突增点，前向吸附到最近 allSyncUs 标记音频突变。
+     */
+    private suspend fun scanAudioEnvelopeAndSpikes(
         context: Context,
         uri: Uri,
-        candidateSyncUs: LongArray,
-        audioBonusOut: FloatArray
-    ) {
+        allSyncUs: LongArray
+    ): AudioScanResult {
+        val spikeFlags = BooleanArray(allSyncUs.size)
         val extractor = MediaExtractor()
         try {
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                ?: return AudioScanResult(spikeFlags, FloatArray(0), 0L, AUDIO_WINDOW_US)
             pfd.use { descriptor ->
                 extractor.setDataSource(descriptor.fileDescriptor)
                 var audioTrackIndex = -1
@@ -505,13 +557,16 @@ object SmartKeyframeAnalyzer {
                         break
                     }
                 }
-                if (audioTrackIndex < 0) return
+                if (audioTrackIndex < 0) {
+                    return AudioScanResult(spikeFlags, FloatArray(0), 0L, AUDIO_WINDOW_US)
+                }
 
                 extractor.selectTrack(audioTrackIndex)
 
                 val windowTimes = ArrayList<Long>(512)
                 val windowBytes = ArrayList<Long>(512)
-                var curWindowStartUs = -1L
+                var firstAudioUs = -1L
+                var curWindowIdx = -1L
                 var curBytesAcc = 0L
                 var packetCount = 0
 
@@ -522,122 +577,81 @@ object SmartKeyframeAnalyzer {
                     val t = extractor.sampleTime
                     if (t < 0L) break
                     val sz = extractor.sampleSize.coerceAtLeast(0L)
-                    if (curWindowStartUs < 0L) {
-                        curWindowStartUs = t
+                    if (firstAudioUs < 0L) {
+                        firstAudioUs = t.coerceAtLeast(0L)
                     }
-                    if (t - curWindowStartUs >= AUDIO_WINDOW_US) {
-                        windowTimes.add(curWindowStartUs)
-                        windowBytes.add(curBytesAcc)
-                        curWindowStartUs = t
+                    val wIdx = ((t - firstAudioUs).coerceAtLeast(0L)) / AUDIO_WINDOW_US
+                    if (curWindowIdx < 0L) {
+                        curWindowIdx = wIdx
                         curBytesAcc = sz
-                    } else {
+                    } else if (wIdx <= curWindowIdx) {
+                        // 兼容偶发音频包时间戳轻微回退，避免波形时间轴倒退错位
                         curBytesAcc += sz
+                    } else {
+                        // 写出上一个窗口并补齐中间静音空窗（确保波形时间轴严格等距单调对齐）
+                        windowTimes.add(firstAudioUs + curWindowIdx * AUDIO_WINDOW_US)
+                        windowBytes.add(curBytesAcc)
+                        var gap = curWindowIdx + 1L
+                        while (gap < wIdx && windowBytes.size < 60_000) {
+                            windowTimes.add(firstAudioUs + gap * AUDIO_WINDOW_US)
+                            windowBytes.add(0L)
+                            gap++
+                        }
+                        curWindowIdx = wIdx
+                        curBytesAcc = sz
                     }
                     packetCount++
                     if (!extractor.advance()) break
                 }
-                if (curWindowStartUs >= 0L && curBytesAcc > 0L) {
-                    windowTimes.add(curWindowStartUs)
+                if (curWindowIdx >= 0L) {
+                    windowTimes.add(firstAudioUs + curWindowIdx * AUDIO_WINDOW_US)
                     windowBytes.add(curBytesAcc)
                 }
 
-                if (windowBytes.size < 4) return
+                if (windowBytes.isEmpty()) {
+                    return AudioScanResult(spikeFlags, FloatArray(0), 0L, AUDIO_WINDOW_US)
+                }
 
-                val sortedBytes = windowBytes.sorted()
-                val median = sortedBytes[sortedBytes.size / 2].coerceAtLeast(1L).toFloat()
+                val sorted = windowBytes.sorted()
+                val median = sorted[sorted.size / 2].coerceAtLeast(1L).toFloat()
+                val p95 = sorted[((sorted.size - 1) * 0.95f).toInt().coerceIn(0, sorted.lastIndex)]
+                    .coerceAtLeast(1L).toFloat()
 
-                for (w in 1 until windowBytes.size) {
-                    val prev = windowBytes[w - 1].toFloat().coerceAtLeast(1f)
-                    val cur = windowBytes[w].toFloat()
-                    val delta = cur - prev
-                    // 仅当当前能量显著高于前窗口且高于中位数底噪时触发音频突变加分
-                    if (delta > median * 0.42f && cur > prev * 1.48f) {
-                        val spikeUs = windowTimes[w]
-                        val snappedIdx = findPreviousOrEqualIndex(candidateSyncUs, spikeUs)
-                        if (snappedIdx >= 0) {
-                            val ratioBoost = ((cur / median) - 1f).coerceIn(0.08f, 0.28f)
-                            audioBonusOut[snappedIdx] = max(audioBonusOut[snappedIdx], ratioBoost)
+                // 归一化为 0f..1f 音频波形条
+                val waveform = FloatArray(windowBytes.size) { idx ->
+                    (windowBytes[idx].toFloat() / p95).coerceIn(0f, 1f)
+                }
+
+                // 检测静音转说话或声音突增，前向吸附到最近 allSyncUs
+                if (windowBytes.size >= 4) {
+                    for (w in 1 until windowBytes.size) {
+                        val prev = windowBytes[w - 1].toFloat().coerceAtLeast(1f)
+                        val cur = windowBytes[w].toFloat()
+                        val delta = cur - prev
+                        if (delta > median * 0.42f && cur > prev * 1.48f) {
+                            val spikeUs = windowTimes[w]
+                            val snappedIdx = findPreviousOrEqualIndex(allSyncUs, spikeUs)
+                            if (snappedIdx in spikeFlags.indices) {
+                                spikeFlags[snappedIdx] = true
+                            }
                         }
                     }
                 }
+
+                return AudioScanResult(
+                    spikeFlags = spikeFlags,
+                    waveform = waveform,
+                    startUs = firstAudioUs.coerceAtLeast(0L),
+                    windowUs = AUDIO_WINDOW_US
+                )
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            // 无音轨或解析异常时静默跳过，纯依赖视觉评分
+            return AudioScanResult(spikeFlags, FloatArray(0), 0L, AUDIO_WINDOW_US)
         } finally {
             runCatching { extractor.release() }
         }
-    }
-
-    private fun estimateNoiseFloor(scores: FloatArray): Float {
-        if (scores.size < 4) return 0f
-        val nonZero = FloatArray(scores.size - 1)
-        for (i in 1 until scores.size) {
-            nonZero[i - 1] = scores[i]
-        }
-        Arrays.sort(nonZero)
-        // 取 35% 低分位作为静态底噪估计，避免全片都是运动画面时抬高底噪，上限 0.03f
-        val p35 = nonZero[(nonZero.size * 0.35f).toInt().coerceIn(0, nonZero.lastIndex)]
-        return p35.coerceIn(0f, 0.03f)
-    }
-
-    /**
-     * 绝对阈值 + 动作起止双保留 + 0.8s 冷却窗口：
-     * - 扫描所有连续超过 threshold 的动作区间 [runStart..runEnd]；
-     * - 保留变化开始的第一帧（入点）+ 区间内显著峰值（距上次保留 >= 0.8s）+ 动作结束回归静止的一帧（出点）；
-     * - 全片纯静止时返回空数组（绝不硬塞固定比例的废帧）。
-     */
-    private fun selectByAbsoluteThresholdWithStartEnd(
-        candidateSyncUs: LongArray,
-        scores: FloatArray,
-        threshold: Float,
-        peakMultiplier: Float
-    ): LongArray {
-        val n = candidateSyncUs.size
-        if (n == 0) return LongArray(0)
-
-        val picked = ArrayList<Long>(32)
-        fun tryAdd(syncUs: Long) {
-            if (picked.isEmpty() || syncUs - picked.last() >= COOLDOWN_WINDOW_US) {
-                picked.add(syncUs)
-            }
-        }
-
-        var i = 0
-        while (i < n) {
-            if (scores[i] >= threshold) {
-                val runStart = i
-                var runEnd = i
-                while (runEnd + 1 < n && scores[runEnd + 1] >= threshold) {
-                    runEnd++
-                }
-
-                // 1. 保留变化开始的第一帧（入点）
-                tryAdd(candidateSyncUs[runStart])
-
-                // 2. 若连续动作较长，保留内部明显高于阈值的局部峰值点
-                val strongPeakThreshold = threshold * peakMultiplier
-                for (k in (runStart + 1) until runEnd) {
-                    val s = scores[k]
-                    if (s >= strongPeakThreshold && s >= scores[k - 1] && s >= scores[k + 1]) {
-                        tryAdd(candidateSyncUs[k])
-                    }
-                }
-
-                // 3. 保留动作结束回归静止的那一帧（出点），方便直接定片段终点
-                val endMarkerIdx = if (runEnd + 1 < n) runEnd + 1 else runEnd
-                if (endMarkerIdx != runStart) {
-                    tryAdd(candidateSyncUs[endMarkerIdx])
-                }
-
-                i = runEnd + 1
-            } else {
-                i++
-            }
-        }
-
-        return picked.toLongArray()
     }
 
     private fun findPreviousOrEqualIndex(sortedUs: LongArray, targetUs: Long): Int {

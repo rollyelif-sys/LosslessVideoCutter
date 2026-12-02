@@ -81,6 +81,7 @@ data class MainUiState(
     val keyframesByUri: Map<Uri, LongArray> = emptyMap(),
     val smartKeyframesByUri: Map<Uri, SmartKeyframeResult> = emptyMap(),
     val smartAnalyzingUris: Set<Uri> = emptySet(),
+    val smartAnalyzeProgressByUri: Map<Uri, Float> = emptyMap(),
     val smartKeyframeLevel: SmartKeyframeLevel = SmartKeyframeLevel.BALANCED,
     val snapToKeyframeEnabled: Boolean = true,
     val coverSourceUri: Uri? = null,
@@ -164,11 +165,50 @@ data class MainUiState(
     val isSmartAnalyzing: Boolean
         get() = smartAnalyzingUris.isNotEmpty()
 
+    val smartAnalyzeProgressPercent: Int
+        get() {
+            if (smartAnalyzingUris.isEmpty()) return 100
+            var sum = 0f
+            for (uri in smartAnalyzingUris) {
+                sum += (smartAnalyzeProgressByUri[uri] ?: 0f).coerceIn(0f, 1f)
+            }
+            return ((sum / smartAnalyzingUris.size.toFloat()) * 100f).toInt().coerceIn(0, 99)
+        }
+
     val isSmartAnalysisReady: Boolean
         get() {
             if (segments.isEmpty()) return false
             val activeUris = segments.map { it.sourceUri }.distinct()
             return activeUris.all { uri -> smartKeyframesByUri.containsKey(uri) && uri !in smartAnalyzingUris }
+        }
+
+    /**
+     * 统计当前时间轴各片段内部（距起止边界 >= 0.5s 且相邻间隔 >= 0.5s）的有效场景切换点总数。
+     */
+    val detectedInternalSceneCutCount: Int
+        get() {
+            if (!isSmartAnalysisReady) return 0
+            val effectiveLevel = if (smartKeyframeLevel == SmartKeyframeLevel.ALL) {
+                SmartKeyframeLevel.BALANCED
+            } else {
+                smartKeyframeLevel
+            }
+            val minPieceUs = 500_000L
+            var count = 0
+            for (seg in segments) {
+                val res = smartKeyframesByUri[seg.sourceUri] ?: continue
+                val cuts = res.forLevel(effectiveLevel)
+                val segStartUs = seg.resolvedStartUs
+                val segEndUs = seg.resolvedEndUs
+                var lastCutUs = segStartUs
+                for (cutUs in cuts) {
+                    if (cutUs - lastCutUs >= minPieceUs && segEndUs - cutUs >= minPieceUs) {
+                        count++
+                        lastCutUs = cutUs
+                    }
+                }
+            }
+            return count
         }
 
     val smartTotalKeyframeCount: Int
@@ -638,6 +678,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 keyframesByUri = emptyMap(),
                 smartKeyframesByUri = emptyMap(),
                 smartAnalyzingUris = emptySet(),
+                smartAnalyzeProgressByUri = emptyMap(),
                 coverSourceUri = null,
                 coverKeyframeUs = null,
                 coverPreviewBitmap = null,
@@ -672,7 +713,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val sessionSnapshot = currentProjectSessionId
         _uiState.update { state ->
             if (state.videoSources.any { it.uri == uri }) {
-                state.copy(smartAnalyzingUris = state.smartAnalyzingUris + uri)
+                state.copy(
+                    smartAnalyzingUris = state.smartAnalyzingUris + uri,
+                    smartAnalyzeProgressByUri = state.smartAnalyzeProgressByUri + (uri to 0f)
+                )
             } else {
                 state
             }
@@ -682,11 +726,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 // 导入后短暂错峰 180ms 让 ExoPlayer 优先完成首帧渲染
                 delay(180L)
                 val appCtx = getApplication<Application>()
-                val keyframes = KeyframeIndexCache.getOrBuild(
+                val indexData = KeyframeIndexCache.getOrBuildWithSizes(
                     context = appCtx,
                     uri = uri,
                     durationUs = info.durationMs * 1000L
                 )
+                val keyframes = indexData.syncUs
                 if (currentProjectSessionId != sessionSnapshot || keyframes.isEmpty()) return@launch
                 _uiState.update { state ->
                     if (state.videoSources.any { it.uri == uri }) {
@@ -696,27 +741,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // 错峰执行纯本地 4×4 分块视觉+音频智能筛帧（复用缩略图缓存 + 最多 80 采样点，4K 1~3s 完成）
-                delay(180L)
+                // 全量执行 PySceneDetect AdaptiveDetector 场景检测 + 音频波形扫描（绝不跳帧抽样）
+                delay(150L)
                 if (currentProjectSessionId != sessionSnapshot) return@launch
                 val lastMod = ThumbnailCacheManager.resolveLastModified(appCtx, uri)
+                var lastUiPercent = -1
                 val smartResult = SmartKeyframeAnalyzer.analyzeOrGet(
                     context = appCtx,
                     uri = uri,
                     fileSize = info.fileSizeBytes,
                     lastModified = lastMod,
                     allSyncUs = keyframes,
-                    isScrubbingFlow = _isScrubbing
+                    sampleSizes = indexData.sampleSizes,
+                    isScrubbingFlow = _isScrubbing,
+                    onProgress = { progress ->
+                        val pct = (progress * 100f).toInt().coerceIn(0, 100)
+                        if (pct != lastUiPercent && currentProjectSessionId == sessionSnapshot) {
+                            lastUiPercent = pct
+                            _uiState.update { st ->
+                                if (uri in st.smartAnalyzingUris) {
+                                    st.copy(smartAnalyzeProgressByUri = st.smartAnalyzeProgressByUri + (uri to progress))
+                                } else {
+                                    st
+                                }
+                            }
+                        }
+                    }
                 )
                 if (currentProjectSessionId != sessionSnapshot) return@launch
                 _uiState.update { state ->
                     if (state.videoSources.any { it.uri == uri }) {
                         state.copy(
                             smartKeyframesByUri = state.smartKeyframesByUri + (uri to smartResult),
-                            smartAnalyzingUris = state.smartAnalyzingUris - uri
+                            smartAnalyzingUris = state.smartAnalyzingUris - uri,
+                            smartAnalyzeProgressByUri = state.smartAnalyzeProgressByUri - uri
                         )
                     } else {
-                        state.copy(smartAnalyzingUris = state.smartAnalyzingUris - uri)
+                        state.copy(
+                            smartAnalyzingUris = state.smartAnalyzingUris - uri,
+                            smartAnalyzeProgressByUri = state.smartAnalyzeProgressByUri - uri
+                        )
                     }
                 }
             } catch (ce: CancellationException) {
@@ -726,8 +790,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 keyframeJobs.remove(uri)
                 _uiState.update { state ->
-                    if (uri in state.smartAnalyzingUris) {
-                        state.copy(smartAnalyzingUris = state.smartAnalyzingUris - uri)
+                    if (uri in state.smartAnalyzingUris || uri in state.smartAnalyzeProgressByUri) {
+                        state.copy(
+                            smartAnalyzingUris = state.smartAnalyzingUris - uri,
+                            smartAnalyzeProgressByUri = state.smartAnalyzeProgressByUri - uri
+                        )
                     } else {
                         state
                     }
@@ -744,8 +811,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val total = previewState.smartTotalKeyframeCount
         val filtered = previewState.smartFilteredKeyframeCount
         val countHint = when {
-            previewState.isSmartAnalyzing -> "（后台分析中…）"
-            total > 0 && next != SmartKeyframeLevel.ALL -> "（保留 $filtered/$total 处变化点）"
+            previewState.isSmartAnalyzing -> "（场景分析 ${previewState.smartAnalyzeProgressPercent}%）"
+            total > 0 && next != SmartKeyframeLevel.ALL -> "（识别 $filtered/$total 处转场）"
             total > 0 -> "（共 $total 个无损关键帧）"
             else -> ""
         }
@@ -753,9 +820,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 smartKeyframeLevel = next,
                 toastMessage = when (next) {
-                    SmartKeyframeLevel.BALANCED -> "智能筛帧：均衡$countHint"
-                    SmartKeyframeLevel.COMPACT -> "智能筛帧：精简$countHint"
-                    SmartKeyframeLevel.ALL -> "智能筛帧：全部$countHint"
+                    SmartKeyframeLevel.BALANCED -> "智能场景$countHint"
+                    SmartKeyframeLevel.COMPACT -> "仅大转场$countHint"
+                    SmartKeyframeLevel.ALL -> "全部关键帧$countHint"
                 }
             )
         }
@@ -784,6 +851,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         return state.keyframesByUri[uri]
+    }
+
+    /**
+     * 借鉴 LosslessCut：按识别出的所有场景转场点一键自动分段（严格锁定无损关键帧 + 自动合并 < 0.5s 极短碎片 + 支持一键撤销）。
+     */
+    fun splitByDetectedScenes(): Long? {
+        val state = _uiState.value
+        if (state.segments.isEmpty()) return null
+
+        if (!state.isSmartAnalysisReady) {
+            _uiState.update {
+                it.copy(toastMessage = "正在进行场景分析（${state.smartAnalyzeProgressPercent}%），请完成后再试")
+            }
+            return null
+        }
+
+        val effectiveLevel = if (state.smartKeyframeLevel == SmartKeyframeLevel.ALL) {
+            SmartKeyframeLevel.BALANCED
+        } else {
+            state.smartKeyframeLevel
+        }
+        val minPieceUs = 500_000L // 自动合并 < 0.5s 的极短碎片
+
+        val newSegments = mutableListOf<VideoSegment>()
+        var totalCutsApplied = 0
+
+        for (seg in state.segments) {
+            val smartRes = state.smartKeyframesByUri[seg.sourceUri]
+            if (smartRes == null) {
+                newSegments.add(seg)
+                continue
+            }
+
+            val segStartUs = seg.resolvedStartUs
+            val segEndUs = seg.resolvedEndUs
+            val cuts = smartRes.forLevel(effectiveLevel)
+            val validCutPoints = mutableListOf<Long>()
+            var lastEdgeUs = segStartUs
+
+            for (cutUs in cuts) {
+                if (cutUs - lastEdgeUs >= minPieceUs && segEndUs - cutUs >= minPieceUs) {
+                    validCutPoints.add(cutUs)
+                    lastEdgeUs = cutUs
+                }
+            }
+
+            if (validCutPoints.isEmpty()) {
+                newSegments.add(seg)
+                continue
+            }
+
+            totalCutsApplied += validCutPoints.size
+            var pieceStartUs = segStartUs
+            for (cutUs in validCutPoints) {
+                newSegments.add(
+                    seg.copy(
+                        id = segmentIdGenerator.getAndIncrement(),
+                        startUs = pieceStartUs,
+                        endUs = cutUs,
+                        exactStartUs = pieceStartUs,
+                        exactEndUs = cutUs
+                    )
+                )
+                pieceStartUs = cutUs
+            }
+            newSegments.add(
+                seg.copy(
+                    id = segmentIdGenerator.getAndIncrement(),
+                    startUs = pieceStartUs,
+                    endUs = segEndUs,
+                    exactStartUs = pieceStartUs,
+                    exactEndUs = segEndUs
+                )
+            )
+        }
+
+        if (totalCutsApplied == 0) {
+            _uiState.update { it.copy(toastMessage = "当前档位未识别出可切分的内部场景转场") }
+            return null
+        }
+
+        val levelNote = if (state.smartKeyframeLevel == SmartKeyframeLevel.ALL) "（按智能场景档）" else ""
+        _uiState.update {
+            it.copy(
+                segments = newSegments,
+                selectedSegmentId = newSegments.first().id,
+                editedPositionMs = 0L,
+                isPlaying = false,
+                undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
+                redoStack = emptyList(),
+                toastMessage = "已按场景自动切分为 ${newSegments.size} 段$levelNote（$totalCutsApplied 处转场，支持撤销）"
+            )
+        }
+        scheduleDraftSave()
+        CrashLogger.recordBreadcrumb("按场景自动分段 cuts=$totalCutsApplied segments=${newSegments.size}")
+        return 0L
     }
 
     /**
@@ -1954,6 +2117,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     keyframesByUri = emptyMap(),
                     smartKeyframesByUri = emptyMap(),
                     smartAnalyzingUris = emptySet(),
+                    smartAnalyzeProgressByUri = emptyMap(),
                     coverSourceUri = null,
                     coverKeyframeUs = null,
                     coverPreviewBitmap = null,
@@ -1985,6 +2149,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     keyframesByUri = it.keyframesByUri - cleanedUris,
                     smartKeyframesByUri = it.smartKeyframesByUri - cleanedUris,
                     smartAnalyzingUris = it.smartAnalyzingUris - cleanedUris,
+                    smartAnalyzeProgressByUri = it.smartAnalyzeProgressByUri - cleanedUris,
                     coverSourceUri = if (coverInvalidated) null else it.coverSourceUri,
                     coverKeyframeUs = if (coverInvalidated) null else it.coverKeyframeUs,
                     coverPreviewBitmap = if (coverInvalidated) null else it.coverPreviewBitmap,

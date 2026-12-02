@@ -1053,8 +1053,10 @@ fun MainScreen(
                                 res.forLevel(uiState.smartKeyframeLevel)
                             }
                         },
+                        smartResultsByUri = uiState.smartKeyframesByUri,
                         smartKeyframeLevel = uiState.smartKeyframeLevel,
                         isSmartAnalyzing = uiState.isSmartAnalyzing,
+                        smartAnalyzeProgressPercent = uiState.smartAnalyzeProgressPercent,
                         smartFilteredCount = uiState.smartFilteredKeyframeCount,
                         smartTotalCount = uiState.smartTotalKeyframeCount,
                         snapToKeyframeEnabled = uiState.snapToKeyframeEnabled,
@@ -1376,11 +1378,41 @@ fun MainScreen(
                 )
 
                 val staticTrimReady = uiState.isSmartAnalysisReady
-                val staticTrimLevelLabel = if (uiState.smartKeyframeLevel == com.lossless.videocutter.model.SmartKeyframeLevel.COMPACT) {
-                    "精简"
+                val detectedCutCount = uiState.detectedInternalSceneCutCount
+                val canAutoSplitScenes = staticTrimReady && detectedCutCount > 0
+                val sceneLevelLabel = if (uiState.smartKeyframeLevel == com.lossless.videocutter.model.SmartKeyframeLevel.COMPACT) {
+                    "仅大转场"
                 } else {
-                    "均衡"
+                    "智能场景"
                 }
+                Button(
+                    onClick = {
+                        showToolsSheet = false
+                        runWithPlayer { it.pause() }
+                        val newPos = viewModel.splitByDetectedScenes()
+                        if (newPos != null) {
+                            seekExoToEditedMs(newPos)
+                        }
+                    },
+                    enabled = canAutoSplitScenes,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF0284C7),
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = when {
+                            !staticTrimReady -> "🎬 按场景自动分段（场景分析 ${uiState.smartAnalyzeProgressPercent}%…）"
+                            detectedCutCount > 0 -> "🎬 按场景自动分段（$detectedCutCount 处转场 · ${sceneLevelLabel} · 可撤销）"
+                            else -> "🎬 按场景自动分段（当前档位暂无内部转场）"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
                 Button(
                     onClick = {
                         if (!staticTrimReady) {
@@ -1403,9 +1435,9 @@ fun MainScreen(
                 ) {
                     Text(
                         text = if (staticTrimReady) {
-                            "✨ 一键剔除静止废段（按${staticTrimLevelLabel}档 · 无损可撤销）"
+                            "✨ 一键剔除静止废段（按${sceneLevelLabel}档 · 无损可撤销）"
                         } else {
-                            "✨ 一键剔除静止废段（关键帧分析中，请稍候…）"
+                            "✨ 一键剔除静止废段（场景分析 ${uiState.smartAnalyzeProgressPercent}%…）"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold

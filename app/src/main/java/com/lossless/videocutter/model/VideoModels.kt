@@ -137,15 +137,15 @@ data class VideoIncompatibilityReport(
 )
 
 /**
- * 智能筛帧档位：
- * - [BALANCED]：默认均衡，保留 Top ~30% 转场与明显画面/声音变化关键帧；
- * - [COMPACT]：精简模式，仅保留 Top ~15% 大转场与高能点；
- * - [ALL]：关闭过滤，使用全部原始关键帧。
+ * 智能场景检测档位（移植 PySceneDetect AdaptiveDetector）：
+ * - [BALANCED]：默认「智能场景」，自适应比值 >= 2.6 且综合分 >= 14.0；
+ * - [COMPACT]：「仅大转场」，自适应比值 >= 3.8 且综合分 >= 22.0；
+ * - [ALL]：「全部」，关闭过滤，使用全部原始无损关键帧。
  */
-enum class SmartKeyframeLevel(val label: String, val keepRatio: Float) {
-    BALANCED("均衡", 0.30f),
-    COMPACT("精简", 0.15f),
-    ALL("全部", 1.0f);
+enum class SmartKeyframeLevel(val label: String) {
+    BALANCED("场景"),
+    COMPACT("大转场"),
+    ALL("全部");
 
     fun next(): SmartKeyframeLevel = when (this) {
         BALANCED -> COMPACT

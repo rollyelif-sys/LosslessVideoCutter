@@ -9,30 +9,39 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Arrays
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 /**
+ * 全量无损关键帧索引快照：
+ * - [syncUs]：严格按 PTS 升序排列并去重的所有同步帧微秒时间戳；
+ * - [sampleSizes]：与 [syncUs] 1:1 对应的 I 帧字节大小（用于检测 VBR 镜头硬切时的体积飙升）。
+ */
+data class KeyframeIndexData(
+    val syncUs: LongArray,
+    val sampleSizes: LongArray
+)
+
+/**
  * 高精度异步关键帧（Sync Frame）索引缓存：
  * 1. 全量包头扫描（零 ByteBuffer 分配、零 readSampleData，仅读容器索引元数据）：
- *    遍历所有视频包筛选 SAMPLE_FLAG_SYNC，收集全部同步帧微秒时间戳并严格按显示时间戳（PTS）升序排序去重，
- *    100% 解决含 B 帧视频 DTS != PTS 导致的漏帧与乱序；
- * 2. 600,000 包安全上限 + 协程取消检查 + 异常时自动回退 SEEK_TO_NEXT_SYNC 兜底；
+ *    遍历所有视频包筛选 SAMPLE_FLAG_SYNC，收集全部同步帧微秒时间戳与 I 帧字节体积，
+ *    并严格按显示时间戳（PTS）升序排序去重，100% 解决含 B 帧视频 DTS != PTS 导致的漏帧与乱序；
+ * 2. 取消超时截断限制，确保长视频 0 漏帧；异常时自动回退 SEEK_TO_NEXT_SYNC 兜底；
  * 3. 提供 O(log N) 二分查找及毫秒向上取整 + 1ms 余量换算，彻底消除预览 1 帧回跳偏差。
  */
 object KeyframeIndexCache {
 
-    private const val MAX_HEADER_PACKETS = 600_000
-    private const val MAX_FALLBACK_KEYFRAMES = 100_000
-    private const val BUILD_TIMEOUT_MS = 20_000L
+    private const val MAX_HEADER_PACKETS = 2_000_000
+    private const val MAX_FALLBACK_KEYFRAMES = 200_000
     private const val MAX_STALL_RETRIES = 8
 
-    private val memoryCache = ConcurrentHashMap<Uri, LongArray>()
-    private val inFlightJobs = ConcurrentHashMap<Uri, CompletableDeferred<LongArray>>()
+    private val memoryCache = ConcurrentHashMap<Uri, KeyframeIndexData>()
+    private val inFlightJobs = ConcurrentHashMap<Uri, CompletableDeferred<KeyframeIndexData>>()
 
-    fun getCached(uri: Uri): LongArray? = memoryCache[uri]
+    fun getCached(uri: Uri): LongArray? = memoryCache[uri]?.syncUs
+
+    fun getCachedData(uri: Uri): KeyframeIndexData? = memoryCache[uri]
 
     /**
      * 将微秒级关键帧 PTS 换算为预览毫秒：向上取整 + 1ms 余量，保证 ExoPlayer 100% 渲染该关键帧本身。
@@ -47,34 +56,39 @@ object KeyframeIndexCache {
         context: Context,
         uri: Uri,
         durationUs: Long
-    ): LongArray {
+    ): LongArray = getOrBuildWithSizes(context, uri, durationUs).syncUs
+
+    suspend fun getOrBuildWithSizes(
+        context: Context,
+        uri: Uri,
+        durationUs: Long
+    ): KeyframeIndexData {
         memoryCache[uri]?.let { return it }
 
         val existing = inFlightJobs[uri]
         if (existing != null) {
-            return runCatching { existing.await() }.getOrDefault(LongArray(0))
+            return runCatching { existing.await() }.getOrDefault(KeyframeIndexData(LongArray(0), LongArray(0)))
         }
 
-        val deferred = CompletableDeferred<LongArray>()
+        val deferred = CompletableDeferred<KeyframeIndexData>()
         val raced = inFlightJobs.putIfAbsent(uri, deferred)
         if (raced != null) {
-            return runCatching { raced.await() }.getOrDefault(LongArray(0))
+            return runCatching { raced.await() }.getOrDefault(KeyframeIndexData(LongArray(0), LongArray(0)))
         }
 
         return try {
-            val built = withTimeoutOrNull(BUILD_TIMEOUT_MS) {
-                buildKeyframeIndex(context.applicationContext, uri, durationUs)
-            } ?: LongArray(0)
-            if (built.isNotEmpty()) {
+            val built = buildKeyframeIndex(context.applicationContext, uri, durationUs)
+            if (built.syncUs.isNotEmpty()) {
                 memoryCache[uri] = built
             }
             deferred.complete(built)
             built
         } catch (t: Throwable) {
-            deferred.complete(LongArray(0))
+            val empty = KeyframeIndexData(LongArray(0), LongArray(0))
+            deferred.complete(empty)
             if (t is kotlinx.coroutines.CancellationException) throw t
             CrashLogger.recordNonFatal("KeyframeIndexBuild", t)
-            LongArray(0)
+            empty
         } finally {
             inFlightJobs.remove(uri, deferred)
         }
@@ -84,7 +98,7 @@ object KeyframeIndexCache {
         context: Context,
         uri: Uri,
         durationUs: Long
-    ): LongArray = withContext(Dispatchers.IO) {
+    ): KeyframeIndexData = withContext(Dispatchers.IO) {
         val fullScan = runCatching {
             scanHeadersForAllSyncUs(context, uri)
         }.onFailure { t ->
@@ -92,7 +106,7 @@ object KeyframeIndexCache {
             CrashLogger.recordNonFatal("KeyframeHeaderScan", t)
         }.getOrNull()
 
-        if (fullScan != null && fullScan.isNotEmpty()) {
+        if (fullScan != null && fullScan.syncUs.isNotEmpty()) {
             return@withContext fullScan
         }
 
@@ -101,21 +115,22 @@ object KeyframeIndexCache {
     }
 
     /**
-     * 主路径：零拷贝全量包头扫描（不分配 ByteBuffer、不调用 readSampleData）。
+     * 主路径：零拷贝全量包头扫描（不分配 ByteBuffer、不调用 readSampleData），同步采集 I 帧体积。
      */
     private suspend fun scanHeadersForAllSyncUs(
         context: Context,
         uri: Uri
-    ): LongArray {
+    ): KeyframeIndexData {
         val extractor = MediaExtractor()
-        val rawSyncList = ArrayList<Long>(512)
+        val rawPairs = ArrayList<Pair<Long, Long>>(512)
 
         try {
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return LongArray(0)
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                ?: return KeyframeIndexData(LongArray(0), LongArray(0))
             pfd.use { descriptor ->
                 extractor.setDataSource(descriptor.fileDescriptor)
                 val primary = LosslessVideoTrimmer.selectPrimaryVideoTrack(extractor)
-                    ?: return LongArray(0)
+                    ?: return KeyframeIndexData(LongArray(0), LongArray(0))
                 extractor.selectTrack(primary.first)
 
                 var packetCount = 0
@@ -128,7 +143,8 @@ object KeyframeIndexCache {
 
                     val flags = extractor.sampleFlags
                     if ((flags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
-                        rawSyncList.add(sampleTime)
+                        val sampleSize = extractor.sampleSize.coerceAtLeast(0L)
+                        rawPairs.add(sampleTime to sampleSize)
                     }
                     packetCount++
                     if (!extractor.advance()) break
@@ -138,7 +154,7 @@ object KeyframeIndexCache {
             runCatching { extractor.release() }
         }
 
-        return sortAndDeduplicate(rawSyncList)
+        return sortAndDeduplicateWithSizes(rawPairs)
     }
 
     /**
@@ -148,16 +164,17 @@ object KeyframeIndexCache {
         context: Context,
         uri: Uri,
         durationUs: Long
-    ): LongArray {
+    ): KeyframeIndexData {
         val extractor = MediaExtractor()
-        val keyframes = ArrayList<Long>(256)
+        val keyframes = ArrayList<Pair<Long, Long>>(256)
 
         try {
-            val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return LongArray(0)
+            val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+                ?: return KeyframeIndexData(LongArray(0), LongArray(0))
             pfd.use { descriptor ->
                 extractor.setDataSource(descriptor.fileDescriptor)
                 val primary = LosslessVideoTrimmer.selectPrimaryVideoTrack(extractor)
-                    ?: return LongArray(0)
+                    ?: return KeyframeIndexData(LongArray(0), LongArray(0))
                 extractor.selectTrack(primary.first)
 
                 val trackDurationUs = if (durationUs > 0L) {
@@ -169,8 +186,8 @@ object KeyframeIndexCache {
 
                 extractor.seekTo(0L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                 var currUs = extractor.sampleTime
-                if (currUs < 0L) return LongArray(0)
-                keyframes.add(currUs)
+                if (currUs < 0L) return KeyframeIndexData(LongArray(0), LongArray(0))
+                keyframes.add(currUs to extractor.sampleSize.coerceAtLeast(0L))
 
                 var stallCount = 0
                 var probeStepUs = 50_000L
@@ -200,7 +217,7 @@ object KeyframeIndexCache {
 
                     stallCount = 0
                     probeStepUs = 50_000L
-                    keyframes.add(nextUs)
+                    keyframes.add(nextUs to extractor.sampleSize.coerceAtLeast(0L))
                     currUs = nextUs
                 }
             }
@@ -211,23 +228,30 @@ object KeyframeIndexCache {
             runCatching { extractor.release() }
         }
 
-        return sortAndDeduplicate(keyframes)
+        return sortAndDeduplicateWithSizes(keyframes)
     }
 
-    private fun sortAndDeduplicate(list: List<Long>): LongArray {
-        if (list.isEmpty()) return LongArray(0)
-        val arr = LongArray(list.size)
-        for (i in list.indices) arr[i] = list[i]
-        Arrays.sort(arr)
-
-        var writeIdx = 0
-        for (i in arr.indices) {
-            val v = arr[i]
-            if (writeIdx == 0 || v != arr[writeIdx - 1]) {
-                arr[writeIdx++] = v
+    private fun sortAndDeduplicateWithSizes(list: List<Pair<Long, Long>>): KeyframeIndexData {
+        if (list.isEmpty()) return KeyframeIndexData(LongArray(0), LongArray(0))
+        val sorted = list.sortedBy { it.first }
+        val uniqueUs = LongArray(sorted.size)
+        val uniqueSizes = LongArray(sorted.size)
+        var uniqueCount = 0
+        for (pair in sorted) {
+            val t = pair.first
+            val sz = pair.second
+            if (uniqueCount == 0 || t != uniqueUs[uniqueCount - 1]) {
+                uniqueUs[uniqueCount] = t
+                uniqueSizes[uniqueCount] = sz
+                uniqueCount++
+            } else if (sz > uniqueSizes[uniqueCount - 1]) {
+                uniqueSizes[uniqueCount - 1] = sz
             }
         }
-        return if (writeIdx == arr.size) arr else arr.copyOf(writeIdx)
+        return KeyframeIndexData(
+            syncUs = uniqueUs.copyOf(uniqueCount),
+            sampleSizes = uniqueSizes.copyOf(uniqueCount)
+        )
     }
 
     /**
