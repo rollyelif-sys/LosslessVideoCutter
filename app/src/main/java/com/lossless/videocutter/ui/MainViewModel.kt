@@ -2,6 +2,7 @@ package com.lossless.videocutter.ui
 
 import android.app.Application
 import android.net.Uri
+import java.util.Locale
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -79,6 +80,7 @@ data class MainUiState(
     val thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>> = emptyMap(),
     val keyframesByUri: Map<Uri, LongArray> = emptyMap(),
     val smartKeyframesByUri: Map<Uri, SmartKeyframeResult> = emptyMap(),
+    val smartAnalyzingUris: Set<Uri> = emptySet(),
     val smartKeyframeLevel: SmartKeyframeLevel = SmartKeyframeLevel.BALANCED,
     val snapToKeyframeEnabled: Boolean = true,
     val coverSourceUri: Uri? = null,
@@ -157,6 +159,46 @@ data class MainUiState(
             val mapping = mapEditedToSource(editedPositionMs) ?: return false
             val seg = mapping.segment
             return (mapping.offsetInSegmentMs >= 200L) && (seg.durationMs - mapping.offsetInSegmentMs >= 200L)
+        }
+
+    val isSmartAnalyzing: Boolean
+        get() = smartAnalyzingUris.isNotEmpty()
+
+    val isSmartAnalysisReady: Boolean
+        get() {
+            if (segments.isEmpty()) return false
+            val activeUris = segments.map { it.sourceUri }.distinct()
+            return activeUris.all { uri -> smartKeyframesByUri.containsKey(uri) && uri !in smartAnalyzingUris }
+        }
+
+    val smartTotalKeyframeCount: Int
+        get() {
+            var total = 0
+            for (seg in segments) {
+                val all = keyframesByUri[seg.sourceUri] ?: continue
+                val startUs = seg.resolvedStartUs
+                val endUs = seg.resolvedEndUs
+                for (kf in all) {
+                    if (kf in startUs..endUs) total++
+                }
+            }
+            return total
+        }
+
+    val smartFilteredKeyframeCount: Int
+        get() {
+            if (smartKeyframeLevel == SmartKeyframeLevel.ALL) return smartTotalKeyframeCount
+            var count = 0
+            for (seg in segments) {
+                val res = smartKeyframesByUri[seg.sourceUri] ?: continue
+                val list = res.forLevel(smartKeyframeLevel)
+                val startUs = seg.resolvedStartUs
+                val endUs = seg.resolvedEndUs
+                for (kf in list) {
+                    if (kf in startUs..endUs) count++
+                }
+            }
+            return count
         }
 
     /**
@@ -595,6 +637,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 thumbnailsByUri = emptyMap(),
                 keyframesByUri = emptyMap(),
                 smartKeyframesByUri = emptyMap(),
+                smartAnalyzingUris = emptySet(),
                 coverSourceUri = null,
                 coverKeyframeUs = null,
                 coverPreviewBitmap = null,
@@ -627,10 +670,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.keyframesByUri.containsKey(uri) || keyframeJobs.containsKey(uri)) return
 
         val sessionSnapshot = currentProjectSessionId
+        _uiState.update { state ->
+            if (state.videoSources.any { it.uri == uri }) {
+                state.copy(smartAnalyzingUris = state.smartAnalyzingUris + uri)
+            } else {
+                state
+            }
+        }
         val job = viewModelScope.launch(vmExceptionHandler) {
             try {
-                // 导入后延迟 300ms 让 ExoPlayer 优先完成首帧渲染，避免与硬件解码器通道争抢
-                delay(300L)
+                // 导入后短暂错峰 180ms 让 ExoPlayer 优先完成首帧渲染
+                delay(180L)
                 val appCtx = getApplication<Application>()
                 val keyframes = KeyframeIndexCache.getOrBuild(
                     context = appCtx,
@@ -646,8 +696,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                // 错峰执行纯本地视觉+音频智能筛帧（受 Semaphore(1) 与 isScrubbingFlow 保护，绝不阻塞 UI 与预览）
-                delay(400L)
+                // 错峰执行纯本地 4×4 分块视觉+音频智能筛帧（复用缩略图缓存 + 最多 80 采样点，4K 1~3s 完成）
+                delay(180L)
                 if (currentProjectSessionId != sessionSnapshot) return@launch
                 val lastMod = ThumbnailCacheManager.resolveLastModified(appCtx, uri)
                 val smartResult = SmartKeyframeAnalyzer.analyzeOrGet(
@@ -661,9 +711,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (currentProjectSessionId != sessionSnapshot) return@launch
                 _uiState.update { state ->
                     if (state.videoSources.any { it.uri == uri }) {
-                        state.copy(smartKeyframesByUri = state.smartKeyframesByUri + (uri to smartResult))
+                        state.copy(
+                            smartKeyframesByUri = state.smartKeyframesByUri + (uri to smartResult),
+                            smartAnalyzingUris = state.smartAnalyzingUris - uri
+                        )
                     } else {
-                        state
+                        state.copy(smartAnalyzingUris = state.smartAnalyzingUris - uri)
                     }
                 }
             } catch (ce: CancellationException) {
@@ -672,20 +725,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 CrashLogger.recordNonFatal("KeyframeIndex", t)
             } finally {
                 keyframeJobs.remove(uri)
+                _uiState.update { state ->
+                    if (uri in state.smartAnalyzingUris) {
+                        state.copy(smartAnalyzingUris = state.smartAnalyzingUris - uri)
+                    } else {
+                        state
+                    }
+                }
             }
         }
         keyframeJobs[uri] = job
     }
 
     fun cycleSmartKeyframeLevel() {
-        val next = _uiState.value.smartKeyframeLevel.next()
+        val current = _uiState.value
+        val next = current.smartKeyframeLevel.next()
+        val previewState = current.copy(smartKeyframeLevel = next)
+        val total = previewState.smartTotalKeyframeCount
+        val filtered = previewState.smartFilteredKeyframeCount
+        val countHint = when {
+            previewState.isSmartAnalyzing -> "（后台分析中…）"
+            total > 0 && next != SmartKeyframeLevel.ALL -> "（保留 $filtered/$total 处变化点）"
+            total > 0 -> "（共 $total 个无损关键帧）"
+            else -> ""
+        }
         _uiState.update {
             it.copy(
                 smartKeyframeLevel = next,
                 toastMessage = when (next) {
-                    SmartKeyframeLevel.BALANCED -> "智能筛帧：均衡（突出转场与画面变化）"
-                    SmartKeyframeLevel.COMPACT -> "智能筛帧：精简（仅保留大转场与高能点）"
-                    SmartKeyframeLevel.ALL -> "智能筛帧：全部（逐关键帧步进）"
+                    SmartKeyframeLevel.BALANCED -> "智能筛帧：均衡$countHint"
+                    SmartKeyframeLevel.COMPACT -> "智能筛帧：精简$countHint"
+                    SmartKeyframeLevel.ALL -> "智能筛帧：全部$countHint"
                 }
             )
         }
@@ -701,13 +771,218 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * 100% 严格按当前筛帧档位解析步进关键帧：
+     * - 在均衡/精简模式下，只要该视频已完成筛帧分析，就严格使用 smartSyncUs（绝不误回退全量）；
+     * - 仅在后台尚未分析完成时，临时使用全量 keyframesByUri 兜底。
+     */
     private fun resolveStepKeyframes(state: MainUiState, uri: Uri): LongArray? {
         if (state.smartKeyframeLevel != SmartKeyframeLevel.ALL) {
-            state.smartKeyframesByUri[uri]?.forLevel(state.smartKeyframeLevel)
-                ?.takeIf { it.isNotEmpty() }
-                ?.let { return it }
+            val smartRes = state.smartKeyframesByUri[uri]
+            if (smartRes != null) {
+                return smartRes.forLevel(state.smartKeyframeLevel)
+            }
         }
         return state.keyframesByUri[uri]
+    }
+
+    /**
+     * 一键剔除静止废段（严格对齐无损关键帧 + 完整支持撤销）：
+     * - 按当前档位（均衡或精简；若当前为全部则自动按均衡）读取重点关键帧；
+     * - 为每颗重点帧前后各扩展 1.0 秒安全缓冲并合并重叠区间；
+     * - 仅剔除连续无任何重点帧且时长超过 3.0 秒的纯静止区间；
+     * - 所有切点吸附至 allSyncUs 真实无损关键帧并写入 exactStartUs / exactEndUs，压入 undoStack。
+     */
+    fun removeStaticSegments(): Long? {
+        val state = _uiState.value
+        if (state.segments.isEmpty()) return null
+
+        if (!state.isSmartAnalysisReady) {
+            _uiState.update { it.copy(toastMessage = "正在分析关键帧，请稍候 1~2 秒再试") }
+            return null
+        }
+
+        val effectiveLevel = if (state.smartKeyframeLevel == SmartKeyframeLevel.ALL) {
+            SmartKeyframeLevel.BALANCED
+        } else {
+            state.smartKeyframeLevel
+        }
+
+        val padUs = 1_000_000L              // 重点帧前后各 1.0s 安全缓冲
+        val minStaticGapUs = 3_000_000L     // 连续静止超过 3.0s 才切分剔除
+        val minKeepSegmentUs = 200_000L     // 保留片段最短 200ms
+
+        val newSegments = mutableListOf<VideoSegment>()
+        var removedStaticCount = 0
+        var totalSavedUs = 0L
+
+        for (seg in state.segments) {
+            val segStartUs = seg.resolvedStartUs
+            val segEndUs = seg.resolvedEndUs
+            val segDurUs = (segEndUs - segStartUs).coerceAtLeast(0L)
+            if (segDurUs <= minStaticGapUs) {
+                newSegments.add(seg)
+                continue
+            }
+
+            val smartRes = state.smartKeyframesByUri[seg.sourceUri]
+            val allSyncUs = state.keyframesByUri[seg.sourceUri]
+            if (smartRes == null) {
+                newSegments.add(seg)
+                continue
+            }
+
+            val smartList = smartRes.forLevel(effectiveLevel)
+            val rawIntervals = mutableListOf<LongArray>()
+            for (kfUs in smartList) {
+                if (kfUs in segStartUs..segEndUs) {
+                    val s = (kfUs - padUs).coerceAtLeast(segStartUs)
+                    val e = (kfUs + padUs).coerceAtMost(segEndUs)
+                    if (e > s) {
+                        rawIntervals.add(longArrayOf(s, e))
+                    }
+                }
+            }
+
+            // 该片段完全没有重点帧且时长 > 3s：整段视为静止废段
+            if (rawIntervals.isEmpty()) {
+                removedStaticCount++
+                totalSavedUs += segDurUs
+                continue
+            }
+
+            // 1. 合并重叠或静止间隔 <= 3.0s 的区间（仅剔除 > 3.0s 的连续纯静止区间）
+            rawIntervals.sortBy { it[0] }
+            val merged = mutableListOf<LongArray>()
+            for (iv in rawIntervals) {
+                if (merged.isEmpty()) {
+                    merged.add(longArrayOf(iv[0], iv[1]))
+                } else {
+                    val last = merged.last()
+                    if (iv[0] - last[1] <= minStaticGapUs) {
+                        last[1] = maxOf(last[1], iv[1])
+                    } else {
+                        merged.add(longArrayOf(iv[0], iv[1]))
+                    }
+                }
+            }
+
+            // 首尾静止不足 3.0s 时向段边界扩展，避免切出无意义小碎边
+            if (merged.first()[0] - segStartUs <= minStaticGapUs) {
+                merged.first()[0] = segStartUs
+            }
+            if (segEndUs - merged.last()[1] <= minStaticGapUs) {
+                merged.last()[1] = segEndUs
+            }
+
+            // 若合并后覆盖整段，说明本段无 >3s 静止区间
+            if (merged.size == 1 && merged[0][0] <= segStartUs && merged[0][1] >= segEndUs) {
+                newSegments.add(seg)
+                continue
+            }
+
+            // 2. 严格对齐到 allSyncUs 真实无损关键帧
+            val snappedIntervals = mutableListOf<LongArray>()
+            for (iv in merged) {
+                var sUs = iv[0]
+                var eUs = iv[1]
+                if (allSyncUs != null && allSyncUs.isNotEmpty()) {
+                    if (sUs > segStartUs) {
+                        val snappedStart = KeyframeIndexCache.findPreviousOrEqualSyncUs(allSyncUs, sUs)
+                            ?: KeyframeIndexCache.findClosestSyncUs(allSyncUs, sUs)
+                        if (snappedStart != null) {
+                            sUs = snappedStart.coerceIn(segStartUs, segEndUs)
+                        }
+                    }
+                    if (eUs < segEndUs) {
+                        val snappedEnd = KeyframeIndexCache.findClosestSyncUs(allSyncUs, eUs)
+                        if (snappedEnd != null) {
+                            eUs = snappedEnd.coerceIn(segStartUs, segEndUs)
+                        }
+                    }
+                }
+                if (eUs - sUs >= minKeepSegmentUs) {
+                    if (snappedIntervals.isNotEmpty() && sUs - snappedIntervals.last()[1] < 500_000L) {
+                        snappedIntervals.last()[1] = maxOf(snappedIntervals.last()[1], eUs)
+                    } else {
+                        snappedIntervals.add(longArrayOf(sUs, eUs))
+                    }
+                }
+            }
+
+            if (snappedIntervals.isEmpty()) {
+                removedStaticCount++
+                totalSavedUs += segDurUs
+                continue
+            }
+
+            // 统计本段剔除的静止区间数量与节省时长
+            var prevEdge = segStartUs
+            for (iv in snappedIntervals) {
+                if (iv[0] - prevEdge > 500_000L) {
+                    removedStaticCount++
+                    totalSavedUs += (iv[0] - prevEdge)
+                }
+                prevEdge = iv[1]
+            }
+            if (segEndUs - prevEdge > 500_000L) {
+                removedStaticCount++
+                totalSavedUs += (segEndUs - prevEdge)
+            }
+
+            for (iv in snappedIntervals) {
+                val startUs = iv[0].coerceAtLeast(0L)
+                val endUs = iv[1].coerceAtLeast(startUs + minKeepSegmentUs)
+                newSegments.add(
+                    seg.copy(
+                        id = segmentIdGenerator.getAndIncrement(),
+                        startUs = startUs,
+                        endUs = endUs,
+                        exactStartUs = startUs,
+                        exactEndUs = endUs
+                    )
+                )
+            }
+        }
+
+        if (newSegments.isEmpty()) {
+            _uiState.update {
+                it.copy(toastMessage = "全片均为静止画面（无变化点），未执行自动剔除")
+            }
+            return null
+        }
+
+        if (removedStaticCount == 0 || totalSavedUs < 300_000L) {
+            _uiState.update {
+                it.copy(toastMessage = "未检测到超过 3 秒的连续静止废段")
+            }
+            return null
+        }
+
+        val savedSec = totalSavedUs / 1_000_000.0
+        val savedText = if (savedSec >= 60.0) {
+            val mins = (savedSec / 60.0).toInt()
+            val secs = (savedSec % 60.0).toInt()
+            "${mins}分${secs}秒"
+        } else {
+            String.format(Locale.US, "%.1f 秒", savedSec)
+        }
+        val levelNote = if (state.smartKeyframeLevel == SmartKeyframeLevel.ALL) "（按均衡档）" else ""
+
+        _uiState.update {
+            it.copy(
+                segments = newSegments,
+                selectedSegmentId = newSegments.first().id,
+                editedPositionMs = 0L,
+                isPlaying = false,
+                undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
+                redoStack = emptyList(),
+                toastMessage = "已自动剔除 $removedStaticCount 段静止画面$levelNote（共省去 $savedText），可随时撤销"
+            )
+        }
+        scheduleDraftSave()
+        CrashLogger.recordBreadcrumb("一键剔除静止废段 removed=$removedStaticCount saved=${savedText}")
+        return 0L
     }
 
     /**
@@ -1678,6 +1953,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     thumbnailsByUri = emptyMap(),
                     keyframesByUri = emptyMap(),
                     smartKeyframesByUri = emptyMap(),
+                    smartAnalyzingUris = emptySet(),
                     coverSourceUri = null,
                     coverKeyframeUs = null,
                     coverPreviewBitmap = null,
@@ -1708,6 +1984,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     thumbnailsByUri = it.thumbnailsByUri - cleanedUris,
                     keyframesByUri = it.keyframesByUri - cleanedUris,
                     smartKeyframesByUri = it.smartKeyframesByUri - cleanedUris,
+                    smartAnalyzingUris = it.smartAnalyzingUris - cleanedUris,
                     coverSourceUri = if (coverInvalidated) null else it.coverSourceUri,
                     coverKeyframeUs = if (coverInvalidated) null else it.coverKeyframeUs,
                     coverPreviewBitmap = if (coverInvalidated) null else it.coverPreviewBitmap,

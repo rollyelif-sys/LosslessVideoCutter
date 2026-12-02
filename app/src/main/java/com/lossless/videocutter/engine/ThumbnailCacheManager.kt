@@ -45,6 +45,8 @@ object ThumbnailCacheManager {
 
     private val writeCounter = AtomicInteger(0)
     private val lastModifiedMemo = ConcurrentHashMap<Uri, Long>()
+    // 轻量级时间索引：uri -> (quantizedTimeMs -> cacheKey)，供智能筛帧直接复用已解码缩略图
+    private val cachedTimeKeyIndex = ConcurrentHashMap<Uri, ConcurrentHashMap<Long, String>>()
 
     // 单线程 decodeDispatcher 内复用的 MediaMetadataRetriever，避免每次抽帧重复解析 MP4 moov
     private var reusableRetrieverUri: Uri? = null
@@ -88,6 +90,44 @@ object ThumbnailCacheManager {
     fun getFromMemory(cacheKey: String): Bitmap? {
         val bmp = memoryCache.get(cacheKey)
         return if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) bmp else null
+    }
+
+    /**
+     * 供智能筛帧复用已解码的缩略图（优先命中 L1 内存，其次 L2 磁盘）：
+     * - 在 toleranceMs 容差范围内查找最接近 targetTimeMs 的缓存缩略图；
+     * - 返回 Pair(bitmap, shouldRecycle)：命中 L1 内存缓存的共享对象严禁外部 recycle()。
+     */
+    fun findNearestCachedBitmap(
+        context: Context,
+        uri: Uri,
+        targetTimeMs: Long,
+        toleranceMs: Long = 600L
+    ): Pair<Bitmap, Boolean>? {
+        val timeMap = cachedTimeKeyIndex[uri] ?: return null
+        var bestKey: String? = null
+        var bestDiff = Long.MAX_VALUE
+        for ((tMs, key) in timeMap) {
+            val diff = kotlin.math.abs(tMs - targetTimeMs)
+            if (diff <= toleranceMs && diff < bestDiff) {
+                bestDiff = diff
+                bestKey = key
+            }
+        }
+        val key = bestKey ?: return null
+        getFromMemory(key)?.let { return Pair(it, false) }
+        val diskBmp = readFromDisk(context.applicationContext, key)
+        if (diskBmp != null && !diskBmp.isRecycled && diskBmp.width > 0 && diskBmp.height > 0) {
+            return Pair(diskBmp, true)
+        }
+        return null
+    }
+
+    private fun recordCachedTimeKey(uri: Uri, quantizedTimeMs: Long, cacheKey: String) {
+        val map = cachedTimeKeyIndex.getOrPut(uri) { ConcurrentHashMap() }
+        if (map.size > 600) {
+            map.clear()
+        }
+        map[quantizedTimeMs] = cacheKey
     }
 
     /**
@@ -140,6 +180,7 @@ object ThumbnailCacheManager {
         }
         if (diskHit != null) {
             memoryCache.put(cacheKey, diskHit)
+            recordCachedTimeKey(sourceUri, quantizedTimeMs, cacheKey)
             return diskHit
         }
 
@@ -168,6 +209,7 @@ object ThumbnailCacheManager {
 
                 if (!decoded.isRecycled && decoded.width > 0 && decoded.height > 0) {
                     memoryCache.put(cacheKey, decoded)
+                    recordCachedTimeKey(sourceUri, quantizedTimeMs, cacheKey)
                     runCatching { writeToDisk(appCtx, cacheKey, decoded) }
                     if (writeCounter.incrementAndGet() % 20 == 0) {
                         runCatching { trimDiskCacheIfNeeded(appCtx) }
@@ -321,6 +363,7 @@ object ThumbnailCacheManager {
     suspend fun clearMemoryAndDiskCache(context: Context): Long = withContext(decodeDispatcher) {
         memoryCache.evictAll()
         lastModifiedMemo.clear()
+        cachedTimeKeyIndex.clear()
         runCatching { reusableRetriever?.release() }
         reusableRetriever = null
         reusableRetrieverUri = null

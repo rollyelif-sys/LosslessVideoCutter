@@ -1054,6 +1054,9 @@ fun MainScreen(
                             }
                         },
                         smartKeyframeLevel = uiState.smartKeyframeLevel,
+                        isSmartAnalyzing = uiState.isSmartAnalyzing,
+                        smartFilteredCount = uiState.smartFilteredKeyframeCount,
+                        smartTotalCount = uiState.smartTotalKeyframeCount,
                         snapToKeyframeEnabled = uiState.snapToKeyframeEnabled,
                         isCompatibleTranscodeMode = uiState.exportMode == ExportMode.COMPATIBLE_TRANSCODE,
                         onCycleSmartKeyframeLevel = viewModel::cycleSmartKeyframeLevel,
@@ -1371,6 +1374,43 @@ fun MainScreen(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
+
+                val staticTrimReady = uiState.isSmartAnalysisReady
+                val staticTrimLevelLabel = if (uiState.smartKeyframeLevel == com.lossless.videocutter.model.SmartKeyframeLevel.COMPACT) {
+                    "精简"
+                } else {
+                    "均衡"
+                }
+                Button(
+                    onClick = {
+                        if (!staticTrimReady) {
+                            viewModel.removeStaticSegments()
+                        } else {
+                            showToolsSheet = false
+                            runWithPlayer { it.pause() }
+                            val newPos = viewModel.removeStaticSegments()
+                            if (newPos != null) {
+                                seekExoToEditedMs(newPos)
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (staticTrimReady) Color(0xFFD97706) else MaterialTheme.colorScheme.surfaceVariant,
+                        contentColor = if (staticTrimReady) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (staticTrimReady) {
+                            "✨ 一键剔除静止废段（按${staticTrimLevelLabel}档 · 无损可撤销）"
+                        } else {
+                            "✨ 一键剔除静止废段（关键帧分析中，请稍候…）"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

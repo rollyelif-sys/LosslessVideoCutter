@@ -45,8 +45,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -112,6 +114,9 @@ fun FilmstripTimeline(
     keyframesByUri: Map<Uri, LongArray> = emptyMap(),
     smartKeyframesByUri: Map<Uri, LongArray> = emptyMap(),
     smartKeyframeLevel: SmartKeyframeLevel = SmartKeyframeLevel.BALANCED,
+    isSmartAnalyzing: Boolean = false,
+    smartFilteredCount: Int = 0,
+    smartTotalCount: Int = 0,
     snapToKeyframeEnabled: Boolean = true,
     isCompatibleTranscodeMode: Boolean = false,
     onCycleSmartKeyframeLevel: () -> Unit = {},
@@ -292,6 +297,9 @@ fun FilmstripTimeline(
                 TimelineAlignmentHeaderBar(
                     syncHintProvider = losslessSyncHintProvider,
                     smartKeyframeLevel = smartKeyframeLevel,
+                    isSmartAnalyzing = isSmartAnalyzing,
+                    smartFilteredCount = smartFilteredCount,
+                    smartTotalCount = smartTotalCount,
                     snapToKeyframeEnabled = snapToKeyframeEnabled,
                     isCompatibleTranscodeMode = isCompatibleTranscodeMode,
                     onCycleSmartKeyframeLevel = onCycleSmartKeyframeLevel,
@@ -489,6 +497,9 @@ fun FilmstripTimeline(
 private fun TimelineAlignmentHeaderBar(
     syncHintProvider: () -> LosslessSyncHint?,
     smartKeyframeLevel: SmartKeyframeLevel,
+    isSmartAnalyzing: Boolean,
+    smartFilteredCount: Int,
+    smartTotalCount: Int,
     snapToKeyframeEnabled: Boolean,
     isCompatibleTranscodeMode: Boolean,
     onCycleSmartKeyframeLevel: () -> Unit,
@@ -532,8 +543,14 @@ private fun TimelineAlignmentHeaderBar(
             )
         }
 
-        // 「智能筛帧」轻量胶囊（循环切换：均衡 / 精简 / 全部）
+        // 「智能筛帧」轻量动态计数胶囊（如 筛帧:分析中 / 筛帧:均衡 14/186 / 筛帧:精简 6/186 / 筛帧:全部 186）
         val isSmartActive = smartKeyframeLevel != SmartKeyframeLevel.ALL
+        val smartCapsuleText = when {
+            isSmartAnalyzing -> "筛帧:分析中"
+            smartTotalCount > 0 && isSmartActive -> "筛帧:${smartKeyframeLevel.label} $smartFilteredCount/$smartTotalCount"
+            smartTotalCount > 0 -> "筛帧:全部 $smartTotalCount"
+            else -> "筛帧:${smartKeyframeLevel.label}"
+        }
         Surface(
             shape = RoundedCornerShape(6.dp),
             color = if (isSmartActive) Color(0xFF451A03) else MaterialTheme.colorScheme.surfaceVariant,
@@ -542,11 +559,12 @@ private fun TimelineAlignmentHeaderBar(
                 .clickable(onClick = onCycleSmartKeyframeLevel)
         ) {
             Text(
-                text = "筛帧·${smartKeyframeLevel.label}",
+                text = smartCapsuleText,
                 style = MaterialTheme.typography.labelSmall,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 color = if (isSmartActive) SmartKeyframeAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
             )
         }
@@ -847,61 +865,101 @@ private fun ClipThumbnailBlock(
                 }
             }
 
-            // 双色关键帧可视化：开启智能筛帧时，普通关键帧为极淡灰点，重点/转场关键帧为醒目琥珀金点+竖线
+            // 高反差双色关键帧可视化：
+            // - 均衡/精简模式（smartKeyframes != null）：被过滤普通帧仅留底边极细微点，重点变化帧在顶部绘制琥珀金色菱形 + 粗竖线；
+            // - 全部模式或分析中（smartKeyframes == null）：绘制全量青色无损关键帧圆点。
             if (keyframes != null && keyframes.isNotEmpty() && segment.durationUs > 0L) {
                 val segStartUs = segment.resolvedStartUs
                 val segEndUs = segment.resolvedEndUs
                 val segDurUs = segment.durationUs.toFloat().coerceAtLeast(1f)
-                val hasSmartHighlight = smartKeyframes != null && smartKeyframes.isNotEmpty()
-                val baseDotRadius = if (hasSmartHighlight) 1.5.dp.toPx() else 2.dp.toPx()
-                val baseDotColor = if (hasSmartHighlight) {
-                    NormalKeyframeMuted.copy(alpha = 0.35f)
-                } else {
-                    SyncMarkerCyan.copy(alpha = 0.85f)
-                }
-                val dotY = 4.dp.toPx()
-                var lastDrawnX = -999f
-                val minGapPx = 6.dp.toPx()
+                val isSmartFilterActive = smartKeyframes != null
 
-                for (kfUs in keyframes) {
-                    if (kfUs < segStartUs) continue
-                    if (kfUs > segEndUs) break
-                    val x = ((kfUs - segStartUs) / segDurUs) * size.width
-                    if (x.isFinite() && x in 0f..size.width && x - lastDrawnX >= minGapPx) {
-                        drawCircle(
-                            color = baseDotColor,
-                            radius = baseDotRadius,
-                            center = Offset(x, dotY)
-                        )
-                        lastDrawnX = x
-                    }
-                }
+                if (isSmartFilterActive) {
+                    // 被过滤掉的普通关键帧：仅在轨道最底边保留极微弱参考底点，不干扰顶边重点刻度
+                    val mutedRadius = 1.1.dp.toPx()
+                    val mutedY = (size.height - 3.dp.toPx()).coerceAtLeast(2f)
+                    val mutedColor = NormalKeyframeMuted.copy(alpha = 0.22f)
+                    var lastMutedX = -999f
+                    val minMutedGapPx = 6.dp.toPx()
 
-                // 叠加绘制智能筛出的重点/转场关键帧（琥珀金色刻度点 + 顶边细竖线）
-                if (hasSmartHighlight && smartKeyframes != null) {
-                    val smartRadius = 2.6.dp.toPx()
-                    val tickBottomY = 12.dp.toPx().coerceAtMost(size.height * 0.35f)
-                    val tickStroke = 1.6.dp.toPx()
-                    var lastSmartX = -999f
-                    val minSmartGapPx = 7.dp.toPx()
-
-                    for (skfUs in smartKeyframes) {
-                        if (skfUs < segStartUs) continue
-                        if (skfUs > segEndUs) break
-                        val x = ((skfUs - segStartUs) / segDurUs) * size.width
-                        if (x.isFinite() && x in 0f..size.width && x - lastSmartX >= minSmartGapPx) {
-                            drawLine(
-                                color = SmartKeyframeAmber.copy(alpha = 0.92f),
-                                start = Offset(x, 0f),
-                                end = Offset(x, tickBottomY),
-                                strokeWidth = tickStroke
-                            )
+                    for (kfUs in keyframes) {
+                        if (kfUs < segStartUs) continue
+                        if (kfUs > segEndUs) break
+                        val x = ((kfUs - segStartUs) / segDurUs) * size.width
+                        if (x.isFinite() && x in 0f..size.width && x - lastMutedX >= minMutedGapPx) {
                             drawCircle(
-                                color = SmartKeyframeAmber,
-                                radius = smartRadius,
+                                color = mutedColor,
+                                radius = mutedRadius,
+                                center = Offset(x, mutedY)
+                            )
+                            lastMutedX = x
+                        }
+                    }
+
+                    // 重点变化/转场关键帧：醒目琥珀金色菱形 + 深色描边粗竖线
+                    val highlightFrames = smartKeyframes!!
+                    if (highlightFrames.isNotEmpty()) {
+                        val tickBottomY = 24.dp.toPx().coerceAtMost(size.height * 0.45f)
+                        val tickOuterStroke = 3.6.dp.toPx()
+                        val tickInnerStroke = 2.2.dp.toPx()
+                        val diamondHalf = 4.2.dp.toPx()
+                        val diamondCenterY = diamondHalf + 1.2.dp.toPx()
+                        val outlineStroke = Stroke(width = 1.1.dp.toPx())
+                        val outlineDark = Color(0xCC0F172A)
+                        val diamondPath = Path()
+                        var lastSmartX = -999f
+                        val minSmartGapPx = 8.dp.toPx()
+
+                        for (skfUs in highlightFrames) {
+                            if (skfUs < segStartUs) continue
+                            if (skfUs > segEndUs) break
+                            val x = ((skfUs - segStartUs) / segDurUs) * size.width
+                            if (x.isFinite() && x in 0f..size.width && x - lastSmartX >= minSmartGapPx) {
+                                // 深色底边线 + 琥珀金色粗竖线
+                                drawLine(
+                                    color = outlineDark,
+                                    start = Offset(x, diamondCenterY),
+                                    end = Offset(x, tickBottomY),
+                                    strokeWidth = tickOuterStroke
+                                )
+                                drawLine(
+                                    color = SmartKeyframeAmber,
+                                    start = Offset(x, diamondCenterY),
+                                    end = Offset(x, tickBottomY),
+                                    strokeWidth = tickInnerStroke
+                                )
+                                // 顶部琥珀金色菱形标记（带深色描边，浅色画面也清晰锐利）
+                                diamondPath.reset()
+                                diamondPath.moveTo(x, diamondCenterY - diamondHalf)
+                                diamondPath.lineTo(x + diamondHalf, diamondCenterY)
+                                diamondPath.lineTo(x, diamondCenterY + diamondHalf)
+                                diamondPath.lineTo(x - diamondHalf, diamondCenterY)
+                                diamondPath.close()
+                                drawPath(path = diamondPath, color = SmartKeyframeAmber)
+                                drawPath(path = diamondPath, color = outlineDark, style = outlineStroke)
+                                lastSmartX = x
+                            }
+                        }
+                    }
+                } else {
+                    // 「全部」模式或后台尚未分析完成：绘制全量青色关键帧点
+                    val dotRadius = 2.dp.toPx()
+                    val dotY = 4.5.dp.toPx()
+                    val dotColor = SyncMarkerCyan.copy(alpha = 0.85f)
+                    var lastDrawnX = -999f
+                    val minGapPx = 6.dp.toPx()
+
+                    for (kfUs in keyframes) {
+                        if (kfUs < segStartUs) continue
+                        if (kfUs > segEndUs) break
+                        val x = ((kfUs - segStartUs) / segDurUs) * size.width
+                        if (x.isFinite() && x in 0f..size.width && x - lastDrawnX >= minGapPx) {
+                            drawCircle(
+                                color = dotColor,
+                                radius = dotRadius,
                                 center = Offset(x, dotY)
                             )
-                            lastSmartX = x
+                            lastDrawnX = x
                         }
                     }
                 }
