@@ -8,6 +8,8 @@ import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
 import com.lossless.videocutter.model.VideoSegment
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -18,21 +20,18 @@ import kotlin.math.max
 import kotlin.math.roundToLong
 
 /**
- * 纯原生 Android MediaExtractor + MediaMuxer 多视频无损流复制与拼接引擎。
- *
- * 核心原则：
- * 1. 绝不解码、绝不重新编码，直接拷贝原始音视频压缩比特流（Stream Copy）。
- * 2. 支持单视频多段裁剪及多视频跨文件无损合并，严格保持用户在时间轴上的排列顺序。
- * 3. 每段视频起点优先使用 SEEK_TO_PREVIOUS_SYNC 吸附至前置关键帧（I帧）；
- *    同一源视频正序相邻裁剪且间隔小于 1 个 GOP 时，自动切换 SEEK_TO_NEXT_SYNC 防止画面重复回放。
- * 4. 统一维护全局单调递增的 videoOffsetUs 与 audioOffsetUs，确保跨视频多段拼接音画严格同步。
- * 5. 保留原视频方向元数据（KEY_ROTATION -> MediaMuxer.setOrientationHint）。
+ * 高性能纯原生 MediaExtractor + MediaMuxer 无损视频流复制引擎：
+ * 1. 单 MediaExtractor 同时选中视频轨与音频轨，一遍交错读取写入，省去双倍文件读取与寻道开销。
+ * 2. 源视频句柄按需懒加载、切换源时立即关闭上一个句柄，极低内存占用支持大批量视频合并。
+ * 3. 支持直写内部 cacheDir 文件路径或 FileDescriptor。
+ * 4. 后台线程降级为 THREAD_PRIORITY_BACKGROUND，每 64 帧检查协程取消，进度回调按 200ms 节流，前台边剪边导零卡顿。
  */
 object LosslessVideoTrimmer {
 
     private const val DEFAULT_BUFFER_SIZE = 2 * 1024 * 1024 // 2 MB
     private const val MAX_BUFFER_SIZE = 16 * 1024 * 1024    // 16 MB
     private const val DEFAULT_FRAME_DURATION_US = 33_333L   // ~30 fps 兜底帧间隔
+    private const val PROGRESS_THROTTLE_MS = 200L           // 进度回调最小间隔 200ms
 
     private val SUPPORTED_MP4_VIDEO_MIMES = setOf(
         MediaFormat.MIMETYPE_VIDEO_AVC,       // video/avc (H.264)
@@ -49,25 +48,40 @@ object LosslessVideoTrimmer {
         MediaFormat.MIMETYPE_AUDIO_AMR_WB     // audio/amr-wb
     )
 
-    private class SourceBundle(
+    /**
+     * 单个当前活动源视频句柄（单 MediaExtractor 承载音视频交错读取，用完即关）。
+     */
+    private class ActiveSourceHandle(
         val uri: Uri,
-        val videoPfd: ParcelFileDescriptor,
-        val videoExtractor: MediaExtractor,
+        val pfd: ParcelFileDescriptor,
+        val extractor: MediaExtractor,
         val videoTrackIndex: Int,
         val videoFormat: MediaFormat?,
-        val audioPfd: ParcelFileDescriptor?,
-        val audioExtractor: MediaExtractor?,
         val audioTrackIndex: Int,
         val audioFormat: MediaFormat?,
         val frameDurationUs: Long
     ) {
+        fun unselectAllTracks() {
+            if (videoTrackIndex != -1) runCatching { extractor.unselectTrack(videoTrackIndex) }
+            if (audioTrackIndex != -1) runCatching { extractor.unselectTrack(audioTrackIndex) }
+        }
+
         fun closeQuietly() {
-            runCatching { videoExtractor.release() }
-            runCatching { audioExtractor?.release() }
-            runCatching { videoPfd.close() }
-            runCatching { audioPfd?.close() }
+            runCatching { extractor.release() }
+            runCatching { pfd.close() }
         }
     }
+
+    private data class ProbedMuxConfig(
+        val baseVideoFormat: MediaFormat?,
+        val baseVideoMime: String?,
+        val baseWidth: Int,
+        val baseHeight: Int,
+        val baseAudioFormat: MediaFormat?,
+        val includeAudioTrack: Boolean,
+        val rotationDegrees: Int,
+        val initialBufferSize: Int
+    )
 
     /**
      * 严格保留用户在时间轴上的片段顺序，仅合并【同一视频源且首尾紧邻相连】的相邻片段。
@@ -94,9 +108,6 @@ object LosslessVideoTrimmer {
         return merged
     }
 
-    /**
-     * 选择主视频轨道（优先时长最长、分辨率最大，避免误选手机相机的封面/缩略图视频轨）。
-     */
     internal fun selectPrimaryVideoTrack(extractor: MediaExtractor): Pair<Int, MediaFormat>? {
         var bestIndex = -1
         var bestFormat: MediaFormat? = null
@@ -113,16 +124,8 @@ object LosslessVideoTrimmer {
             } else {
                 0L
             }
-            val width = if (format.containsKey(MediaFormat.KEY_WIDTH)) {
-                runCatching { format.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(0)
-            } else {
-                0
-            }
-            val height = if (format.containsKey(MediaFormat.KEY_HEIGHT)) {
-                runCatching { format.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(0)
-            } else {
-                0
-            }
+            val width = getIntSafe(format, MediaFormat.KEY_WIDTH)
+            val height = getIntSafe(format, MediaFormat.KEY_HEIGHT)
             val pixels = width.toLong() * height.toLong()
 
             val isBetter = bestIndex == -1 ||
@@ -138,9 +141,6 @@ object LosslessVideoTrimmer {
         return if (bestIndex != -1 && bestFormat != null) bestIndex to bestFormat else null
     }
 
-    /**
-     * 查找距离 targetMs 最近的视频关键帧（I帧）精确时间戳（微秒）。
-     */
     fun findClosestKeyframeUs(context: Context, sourceUri: Uri, targetMs: Long): Long? {
         var pfd: ParcelFileDescriptor? = null
         var extractor: MediaExtractor? = null
@@ -161,85 +161,57 @@ object LosslessVideoTrimmer {
     }
 
     /**
-     * 按保留片段顺序遍历各视频源，将多个保留片段无损拼接写入同一个 MediaMuxer 输出文件。
+     * 按保留片段顺序无损拼接写入目标文件（outputPath 与 outputFd 二选一传入）。
      */
     suspend fun trimAndConcat(
         context: Context,
-        outputFd: FileDescriptor,
+        outputPath: String? = null,
+        outputFd: FileDescriptor? = null,
         rawSegments: List<VideoSegment>,
         coverSourceUri: Uri? = null,
         coverKeyframeUs: Long? = null,
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ) {
+        require(outputPath != null || outputFd != null) { "必须提供 outputPath 或 outputFd" }
+
         val segments = normalizeSegments(rawSegments)
         if (segments.isEmpty()) {
             throw IllegalArgumentException("没有有效的保留片段可供导出")
         }
 
+        val prevThreadPriority = Process.getThreadPriority(Process.myTid())
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+
         val totalTargetDurationUs = segments.sumOf { it.durationUs }.coerceAtLeast(1L)
-        val bundles = LinkedHashMap<Uri, SourceBundle>()
+        var activeHandle: ActiveSourceHandle? = null
         var muxer: MediaMuxer? = null
         var muxerStarted = false
 
         try {
-            val allUris = buildSet {
-                segments.forEach { add(it.sourceUri) }
-                if (coverSourceUri != null) add(coverSourceUri)
-            }
-            for (uri in allUris) {
-                bundles[uri] = openSourceBundle(context, uri)
-            }
+            currentCoroutineContext().ensureActive()
+            onProgress(0f, 1, segments.size)
 
-            val firstBundle = bundles[segments.first().sourceUri]
-                ?: throw IOException("无法读取首个视频片段的轨道信息")
+            // 1. 轻量级串行探测首段格式与音轨存在性（每次仅打开 1 个文件并立即关闭，不占句柄）
+            val muxConfig = probeMuxConfiguration(context, segments)
 
-            val baseVideoFormat = firstBundle.videoFormat
-            val baseAudioFormat = bundles.values.firstNotNullOfOrNull { it.audioFormat }
-
-            if (baseVideoFormat == null && baseAudioFormat == null) {
-                throw IOException("未在文件中检测到有效的视频或音频轨道")
+            muxer = if (outputPath != null) {
+                MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            } else {
+                MediaMuxer(outputFd!!, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             }
 
-            // 再次在导出层兜底校验多视频轨道兼容性（带安全读取防护）
-            if (bundles.size > 1 && baseVideoFormat != null) {
-                val baseMime = baseVideoFormat.getString(MediaFormat.KEY_MIME)
-                val baseW = getIntSafe(baseVideoFormat, MediaFormat.KEY_WIDTH)
-                val baseH = getIntSafe(baseVideoFormat, MediaFormat.KEY_HEIGHT)
-                for ((_, b) in bundles) {
-                    val vf = b.videoFormat ?: throw IllegalArgumentException("部分视频缺少视频轨，无法无损合并")
-                    val m = vf.getString(MediaFormat.KEY_MIME)
-                    val w = getIntSafe(vf, MediaFormat.KEY_WIDTH)
-                    val h = getIntSafe(vf, MediaFormat.KEY_HEIGHT)
-                    if (m != baseMime || w != baseW || h != baseH) {
-                        throw IllegalArgumentException("存在编码或分辨率不一致的视频片段，无法无损合并")
-                    }
-                }
-            }
-
-            val includeAudioTrack = baseAudioFormat != null &&
-                segments.any { seg ->
-                    val b = bundles[seg.sourceUri]
-                    b?.audioExtractor != null && hasAnyAudioSampleInSegment(b.audioExtractor, seg)
-                }
-
-            muxer = MediaMuxer(outputFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-
-            val dstVideoTrackIndex = baseVideoFormat?.let { muxer.addTrack(it) } ?: -1
-            val dstAudioTrackIndex = if (includeAudioTrack) {
-                muxer.addTrack(baseAudioFormat!!)
+            val dstVideoTrackIndex = muxConfig.baseVideoFormat?.let { muxer.addTrack(it) } ?: -1
+            val dstAudioTrackIndex = if (muxConfig.includeAudioTrack && muxConfig.baseAudioFormat != null) {
+                muxer.addTrack(muxConfig.baseAudioFormat)
             } else {
                 -1
             }
 
-            val rotation = readRotationDegrees(context, firstBundle.uri, baseVideoFormat)
-            if (rotation != 0) {
-                muxer.setOrientationHint(rotation)
+            if (muxConfig.rotationDegrees != 0) {
+                muxer.setOrientationHint(muxConfig.rotationDegrees)
             }
 
-            val maxInitialBuf = bundles.values.maxOf {
-                computeInitialBufferSize(it.videoFormat, it.audioFormat)
-            }
-            var buffer = ByteBuffer.allocateDirect(maxInitialBuf)
+            var buffer = ByteBuffer.allocateDirect(muxConfig.initialBufferSize)
             val bufferInfo = MediaCodec.BufferInfo()
 
             muxer.start()
@@ -255,20 +227,53 @@ object LosslessVideoTrimmer {
             var completedTargetDurationUs = 0L
             var totalVideoSamplesWritten = 0
             var totalAudioSamplesWritten = 0
+            var lastProgressEmitClockMs = SystemClock.elapsedRealtime()
+            var packetCheckCounter = 0
 
-            // 0. 若设置了无损封面，前置 1 个原视频关键帧置于 0ms
+            fun getOrSwitchHandle(targetUri: Uri): ActiveSourceHandle {
+                val current = activeHandle
+                if (current != null && current.uri == targetUri) {
+                    current.unselectAllTracks()
+                    return current
+                }
+                current?.closeQuietly()
+                val opened = openSingleExtractorHandle(context, targetUri)
+                if (muxConfig.baseVideoFormat != null) {
+                    val candVf = opened.videoFormat
+                        ?: run {
+                            opened.closeQuietly()
+                            throw IllegalArgumentException("部分视频缺少视频轨，无法无损合并")
+                        }
+                    val m = candVf.getString(MediaFormat.KEY_MIME)
+                    val (w, h) = VideoMetadataReader.extractDisplayResolution(candVf)
+                    val widthMatch = w == muxConfig.baseWidth
+                    val heightMatch = h == muxConfig.baseHeight ||
+                        (kotlin.math.abs(h - muxConfig.baseHeight) <= 8 && max(h, muxConfig.baseHeight) % 16 == 0)
+                    if (m != muxConfig.baseVideoMime || !widthMatch || !heightMatch) {
+                        opened.closeQuietly()
+                        throw IllegalArgumentException(
+                            "存在编码或分辨率不一致的视频片段（基准: ${muxConfig.baseVideoMime} ${muxConfig.baseWidth}×${muxConfig.baseHeight}，当前: $m ${w}×${h}），无法无损合并"
+                        )
+                    }
+                }
+                activeHandle = opened
+                return opened
+            }
+
+            // 2. 若设置了无损封面，前置 1 个原视频关键帧置于 0ms（若封面与首段同源，直接复用句柄不重开）
             if (coverSourceUri != null && coverKeyframeUs != null && dstVideoTrackIndex != -1) {
-                val coverBundle = bundles[coverSourceUri]
-                if (coverBundle != null && coverBundle.videoTrackIndex != -1) {
-                    coverBundle.videoExtractor.seekTo(
+                val coverHandle = getOrSwitchHandle(coverSourceUri)
+                if (coverHandle.videoTrackIndex != -1) {
+                    coverHandle.extractor.selectTrack(coverHandle.videoTrackIndex)
+                    coverHandle.extractor.seekTo(
                         coverKeyframeUs.coerceAtLeast(0L),
                         MediaExtractor.SEEK_TO_CLOSEST_SYNC
                     )
-                    val syncTime = coverBundle.videoExtractor.sampleTime
-                    val isSync = (coverBundle.videoExtractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                    val syncTime = coverHandle.extractor.sampleTime
+                    val isSync = (coverHandle.extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
                     if (syncTime >= 0L && isSync) {
-                        val (coverSize, activeBuffer) = readSampleWithResize(coverBundle.videoExtractor, buffer)
-                        buffer = activeBuffer
+                        val (coverSize, activeBuf) = readSampleWithResize(coverHandle.extractor, buffer)
+                        buffer = activeBuf
                         if (coverSize > 0) {
                             bufferInfo.offset = 0
                             bufferInfo.size = coverSize
@@ -277,31 +282,28 @@ object LosslessVideoTrimmer {
                             muxer.writeSampleData(dstVideoTrackIndex, buffer, bufferInfo)
                             totalVideoSamplesWritten++
                             lastVideoMaxPtsUs = 0L
-                            videoOffsetUs = coverBundle.frameDurationUs
-                            audioOffsetUs = coverBundle.frameDurationUs
+                            videoOffsetUs = coverHandle.frameDurationUs
+                            audioOffsetUs = coverHandle.frameDurationUs
                         }
                     }
+                    coverHandle.unselectAllTracks()
                 }
             }
 
-            // 1. 按时间轴顺序依次处理每一段（支持跨视频无缝流复制合并）
+            // 3. 按片段顺序单句柄懒加载、单 MediaExtractor 音视频一遍交错拷贝
             segments.forEachIndexed { index, segment ->
                 currentCoroutineContext().ensureActive()
 
-                val bundle = bundles[segment.sourceUri]
-                    ?: throw IOException("找不到片段对应的源视频流")
+                val handle = getOrSwitchHandle(segment.sourceUri)
+                val extractor = handle.extractor
+                val vTrack = handle.videoTrackIndex
+                val aTrack = if (dstAudioTrackIndex != -1) handle.audioTrackIndex else -1
+
                 val segIndex1Based = index + 1
                 val targetStartUs = segment.startUs
                 val targetEndUs = segment.endUs
                 val targetSegDurationUs = (targetEndUs - targetStartUs).coerceAtLeast(1L)
 
-                onProgress(
-                    (completedTargetDurationUs.toFloat() / totalTargetDurationUs).coerceIn(0f, 0.99f),
-                    segIndex1Based,
-                    segments.size
-                )
-
-                // 若切换了视频源，或用户调整了同视频片段顺序（非正序相邻裁剪），重置同 GOP 防重锚点
                 val isSameSourceChronological = prevSourceUri == segment.sourceUri &&
                     prevTargetStartUs >= 0L &&
                     targetStartUs >= prevTargetStartUs
@@ -311,58 +313,118 @@ object LosslessVideoTrimmer {
 
                 var actualWindowStartUs = targetStartUs
                 var actualWindowDurationUs = targetSegDurationUs
+                var actualWindowEndUs = Long.MAX_VALUE
                 var wroteAnyVideo = false
                 var skipSegmentBecauseSameGop = false
 
-                // 拷贝视频轨
-                if (bundle.videoTrackIndex != -1 && dstVideoTrackIndex != -1) {
-                    val vExtractor = bundle.videoExtractor
-                    vExtractor.seekTo(targetStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                    var firstSampleTime = vExtractor.sampleTime
+                if (vTrack != -1 && dstVideoTrackIndex != -1) {
+                    // 先仅选中视频轨做关键帧精准定位（避免同时选中音轨时 sampleTime 落到音频包上）
+                    extractor.selectTrack(vTrack)
+                    extractor.seekTo(targetStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    var firstVideoTime = extractor.sampleTime
 
-                    if (firstSampleTime >= 0L && prevActualVideoEndUs >= 0L && firstSampleTime < prevActualVideoEndUs) {
-                        vExtractor.seekTo(targetStartUs, MediaExtractor.SEEK_TO_NEXT_SYNC)
-                        val nextSyncTime = vExtractor.sampleTime
+                    if (firstVideoTime >= 0L && prevActualVideoEndUs >= 0L && firstVideoTime < prevActualVideoEndUs) {
+                        extractor.seekTo(targetStartUs, MediaExtractor.SEEK_TO_NEXT_SYNC)
+                        val nextSyncTime = extractor.sampleTime
                         if (nextSyncTime in prevActualVideoEndUs until targetEndUs) {
-                            firstSampleTime = nextSyncTime
+                            firstVideoTime = nextSyncTime
                         } else {
                             skipSegmentBecauseSameGop = true
                         }
                     }
 
-                    if (!skipSegmentBecauseSameGop && firstSampleTime >= 0L) {
-                        actualWindowStartUs = firstSampleTime
-                        var segMaxSrcVideoPtsUs = actualWindowStartUs
-                        var frameCount = 0
+                    if (firstVideoTime < 0L) {
+                        skipSegmentBecauseSameGop = true
+                    } else if (!skipSegmentBecauseSameGop) {
+                        actualWindowStartUs = firstVideoTime
+                        // 若包含音轨，同时选中音轨并重新 seek 到该精确视频关键帧起点，实现一遍交错读取
+                        if (aTrack != -1) {
+                            extractor.selectTrack(aTrack)
+                            extractor.seekTo(actualWindowStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        }
+                    }
+                } else if (aTrack != -1 && dstAudioTrackIndex != -1) {
+                    // 纯音频兜底
+                    extractor.selectTrack(aTrack)
+                    extractor.seekTo(targetStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    actualWindowStartUs = targetStartUs
+                    actualWindowEndUs = targetEndUs
+                } else {
+                    skipSegmentBecauseSameGop = true
+                }
 
-                        while (true) {
+                if (!skipSegmentBecauseSameGop) {
+                    var videoDone = (vTrack == -1 || dstVideoTrackIndex == -1)
+                    var firstVideoSyncSeen = videoDone
+                    var wroteAnyAudio = false
+                    var segMaxSrcVideoPtsUs = actualWindowStartUs
+                    var videoFrameCount = 0
+                    var audioSampleCount = 0
+
+                    while (true) {
+                        if ((++packetCheckCounter and 63) == 0) {
                             currentCoroutineContext().ensureActive()
+                        }
 
-                            val sampleTime = vExtractor.sampleTime
-                            if (sampleTime < 0L) break
+                        val sampleTrack = extractor.sampleTrackIndex
+                        if (sampleTrack < 0) break
 
+                        val sampleTime = extractor.sampleTime
+                        if (sampleTime < 0L) break
+
+                        if (sampleTrack == vTrack && !videoDone) {
+                            if (!firstVideoSyncSeen) {
+                                val isSync = (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+                                if (!isSync || sampleTime < actualWindowStartUs) {
+                                    if (!extractor.advance()) break
+                                    continue
+                                }
+                                firstVideoSyncSeen = true
+                                if (!wroteAnyAudio) {
+                                    actualWindowStartUs = sampleTime
+                                }
+                                segMaxSrcVideoPtsUs = sampleTime
+                            }
+
+                            // 跳过开放 GOP 中早于起始关键帧的孤立 B 帧
                             if (sampleTime < actualWindowStartUs) {
-                                if (!vExtractor.advance()) break
+                                if (!extractor.advance()) break
                                 continue
                             }
 
+                            // 视频轨到达片段终点 -> 结算实际视频窗口结束时间，立即取消选中视频轨，仅留音频轨补齐尾部
                             if (sampleTime >= targetEndUs && wroteAnyVideo) {
-                                break
+                                val inferredStep = if (videoFrameCount > 1) {
+                                    ((segMaxSrcVideoPtsUs - actualWindowStartUs) / (videoFrameCount - 1))
+                                        .coerceIn(8_000L, 100_000L)
+                                } else {
+                                    handle.frameDurationUs
+                                }
+                                actualWindowDurationUs = (segMaxSrcVideoPtsUs - actualWindowStartUs) + inferredStep
+                                actualWindowEndUs = actualWindowStartUs + actualWindowDurationUs
+                                prevActualVideoEndUs = actualWindowEndUs
+                                extractor.unselectTrack(vTrack)
+                                videoDone = true
+                                if (aTrack == -1 || dstAudioTrackIndex == -1) {
+                                    break
+                                }
+                                // 注意：unselectTrack 后当前游标已自动指向剩余音轨样本，无需调用 advance()
+                                continue
                             }
 
-                            val (sampleSize, activeBuffer) = readSampleWithResize(vExtractor, buffer)
-                            buffer = activeBuffer
+                            val (sampleSize, activeBuf) = readSampleWithResize(extractor, buffer)
+                            buffer = activeBuf
                             if (sampleSize < 0) break
 
                             val newPtsUs = videoOffsetUs + (sampleTime - actualWindowStartUs)
                             bufferInfo.offset = 0
                             bufferInfo.size = sampleSize
                             bufferInfo.presentationTimeUs = newPtsUs
-                            bufferInfo.flags = mapSampleFlags(vExtractor.sampleFlags)
+                            bufferInfo.flags = mapSampleFlags(extractor.sampleFlags)
 
                             muxer.writeSampleData(dstVideoTrackIndex, buffer, bufferInfo)
                             wroteAnyVideo = true
-                            frameCount++
+                            videoFrameCount++
                             totalVideoSamplesWritten++
 
                             if (sampleTime > segMaxSrcVideoPtsUs) {
@@ -372,86 +434,124 @@ object LosslessVideoTrimmer {
                                 lastVideoMaxPtsUs = newPtsUs
                             }
 
-                            if (frameCount % 30 == 0) {
+                            val nowMs = SystemClock.elapsedRealtime()
+                            if (nowMs - lastProgressEmitClockMs >= PROGRESS_THROTTLE_MS) {
+                                lastProgressEmitClockMs = nowMs
                                 val segProgressUs = (sampleTime - targetStartUs).coerceIn(0L, targetSegDurationUs)
                                 val overall = (completedTargetDurationUs + segProgressUs).toFloat() / totalTargetDurationUs
                                 onProgress(overall.coerceIn(0f, 0.99f), segIndex1Based, segments.size)
                             }
 
-                            if (!vExtractor.advance()) break
-                        }
-
-                        if (wroteAnyVideo) {
-                            val inferredFrameStep = if (frameCount > 1) {
-                                ((segMaxSrcVideoPtsUs - actualWindowStartUs) / (frameCount - 1))
-                                    .coerceIn(8_000L, 100_000L)
-                            } else {
-                                bundle.frameDurationUs
+                            if (!extractor.advance()) break
+                        } else if (sampleTrack == aTrack && dstAudioTrackIndex != -1) {
+                            // 跳过早于实际视频起始关键帧的音频包，保证起点音画严格对齐
+                            if (sampleTime < actualWindowStartUs) {
+                                if (!extractor.advance()) break
+                                continue
                             }
-                            actualWindowDurationUs = (segMaxSrcVideoPtsUs - actualWindowStartUs) + inferredFrameStep
-                            prevActualVideoEndUs = actualWindowStartUs + actualWindowDurationUs
+
+                            // 若视频尚未因到达 targetEndUs 而主动结束，但视频已在文件末尾自然 EOF（音频时间戳明显超出最后视频帧）
+                            if (!videoDone && wroteAnyVideo && sampleTime > segMaxSrcVideoPtsUs + 1_500_000L) {
+                                val inferredStep = if (videoFrameCount > 1) {
+                                    ((segMaxSrcVideoPtsUs - actualWindowStartUs) / (videoFrameCount - 1))
+                                        .coerceIn(8_000L, 100_000L)
+                                } else {
+                                    handle.frameDurationUs
+                                }
+                                actualWindowDurationUs = (segMaxSrcVideoPtsUs - actualWindowStartUs) + inferredStep
+                                actualWindowEndUs = actualWindowStartUs + actualWindowDurationUs
+                                prevActualVideoEndUs = actualWindowEndUs
+                                extractor.unselectTrack(vTrack)
+                                videoDone = true
+                            }
+
+                            if (videoDone && sampleTime >= actualWindowEndUs) {
+                                break
+                            }
+                            // 防止异常非交错文件中在视频尚未读完时写入超出 targetEndUs 太多的尾部音频
+                            if (!videoDone && sampleTime >= targetEndUs + 250_000L) {
+                                // 若遇到极端非交错容器（音频全排在视频前），临时取消音轨先读完视频再回补音轨
+                                extractor.unselectTrack(aTrack)
+                                continue
+                            }
+
+                            val (sampleSize, activeBuf) = readSampleWithResize(extractor, buffer)
+                            buffer = activeBuf
+                            if (sampleSize < 0) break
+
+                            var newAudioPtsUs = audioOffsetUs + (sampleTime - actualWindowStartUs)
+                            if (newAudioPtsUs <= lastAudioPtsUs) {
+                                newAudioPtsUs = lastAudioPtsUs + 1L
+                            }
+                            lastAudioPtsUs = newAudioPtsUs
+
+                            bufferInfo.offset = 0
+                            bufferInfo.size = sampleSize
+                            bufferInfo.presentationTimeUs = newAudioPtsUs
+                            bufferInfo.flags = mapSampleFlags(extractor.sampleFlags)
+
+                            muxer.writeSampleData(dstAudioTrackIndex, buffer, bufferInfo)
+                            wroteAnyAudio = true
+                            audioSampleCount++
+                            totalAudioSamplesWritten++
+
+                            if (!extractor.advance()) break
+                        } else {
+                            if (!extractor.advance()) break
                         }
                     }
-                }
 
-                // 拷贝音频轨（严格对齐当前段实际视频窗口，使用全局 audioOffsetUs 保持跨视频音画锁定）
-                if (!skipSegmentBecauseSameGop &&
-                    dstAudioTrackIndex != -1 &&
-                    bundle.audioExtractor != null &&
-                    (bundle.videoTrackIndex == -1 || wroteAnyVideo)
-                ) {
-                    val aExtractor = bundle.audioExtractor
-                    val actualWindowEndUs = actualWindowStartUs + actualWindowDurationUs
-                    aExtractor.seekTo(actualWindowStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-
-                    var audioSampleCount = 0
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-
-                        val sampleTime = aExtractor.sampleTime
-                        if (sampleTime < 0L) break
-
-                        if (sampleTime < actualWindowStartUs) {
-                            if (!aExtractor.advance()) break
-                            continue
+                    // 若视频读到文件自然末尾（EOF）而未触发 sampleTime >= targetEndUs 分支，补算实际窗口时长
+                    if (!videoDone && wroteAnyVideo) {
+                        val inferredStep = if (videoFrameCount > 1) {
+                            ((segMaxSrcVideoPtsUs - actualWindowStartUs) / (videoFrameCount - 1))
+                                .coerceIn(8_000L, 100_000L)
+                        } else {
+                            handle.frameDurationUs
                         }
-
-                        if (sampleTime >= actualWindowEndUs) {
-                            break
-                        }
-
-                        val (sampleSize, activeBuffer) = readSampleWithResize(aExtractor, buffer)
-                        buffer = activeBuffer
-                        if (sampleSize < 0) break
-
-                        var newAudioPtsUs = audioOffsetUs + (sampleTime - actualWindowStartUs)
-                        if (newAudioPtsUs <= lastAudioPtsUs) {
-                            newAudioPtsUs = lastAudioPtsUs + 1L
-                        }
-                        lastAudioPtsUs = newAudioPtsUs
-
-                        bufferInfo.offset = 0
-                        bufferInfo.size = sampleSize
-                        bufferInfo.presentationTimeUs = newAudioPtsUs
-                        bufferInfo.flags = mapSampleFlags(aExtractor.sampleFlags)
-
-                        muxer.writeSampleData(dstAudioTrackIndex, buffer, bufferInfo)
-                        audioSampleCount++
-                        totalAudioSamplesWritten++
-
-                        if (!aExtractor.advance()) break
-                    }
-
-                    if (!wroteAnyVideo && audioSampleCount > 0 && lastAudioPtsUs >= audioOffsetUs) {
+                        actualWindowDurationUs = (segMaxSrcVideoPtsUs - actualWindowStartUs) + inferredStep
+                        actualWindowEndUs = actualWindowStartUs + actualWindowDurationUs
+                        prevActualVideoEndUs = actualWindowEndUs
+                    } else if (!wroteAnyVideo && audioSampleCount > 0 && lastAudioPtsUs >= audioOffsetUs) {
                         actualWindowDurationUs = (lastAudioPtsUs - audioOffsetUs) + 21_333L
                     }
+
+                    // 若因极端非交错容器在中途临时取消了音轨，快速补齐剩余窗口音频
+                    if (aTrack != -1 && dstAudioTrackIndex != -1 && wroteAnyVideo && audioSampleCount == 0) {
+                        handle.unselectAllTracks()
+                        extractor.selectTrack(aTrack)
+                        extractor.seekTo(actualWindowStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        while (true) {
+                            if ((++packetCheckCounter and 63) == 0) {
+                                currentCoroutineContext().ensureActive()
+                            }
+                            val t = extractor.sampleTime
+                            if (t < 0L || t >= actualWindowEndUs) break
+                            if (t >= actualWindowStartUs) {
+                                val (sz, activeBuf) = readSampleWithResize(extractor, buffer)
+                                buffer = activeBuf
+                                if (sz < 0) break
+                                var pts = audioOffsetUs + (t - actualWindowStartUs)
+                                if (pts <= lastAudioPtsUs) pts = lastAudioPtsUs + 1L
+                                lastAudioPtsUs = pts
+                                bufferInfo.offset = 0
+                                bufferInfo.size = sz
+                                bufferInfo.presentationTimeUs = pts
+                                bufferInfo.flags = mapSampleFlags(extractor.sampleFlags)
+                                muxer.writeSampleData(dstAudioTrackIndex, buffer, bufferInfo)
+                                totalAudioSamplesWritten++
+                            }
+                            if (!extractor.advance()) break
+                        }
+                    }
                 }
 
-                // 推进下一段的全局统一时间轴偏移量（videoOffsetUs 与 audioOffsetUs 同步锁相推进，防止跨视频音画脱节）
-                if (wroteAnyVideo || (bundle.videoTrackIndex == -1 && totalAudioSamplesWritten > 0)) {
+                handle.unselectAllTracks()
+
+                if (wroteAnyVideo || (vTrack == -1 && totalAudioSamplesWritten > 0)) {
                     val nextFromVideoDur = videoOffsetUs + actualWindowDurationUs
                     val nextFromVideoMax = if (lastVideoMaxPtsUs >= 0L) {
-                        lastVideoMaxPtsUs + bundle.frameDurationUs
+                        lastVideoMaxPtsUs + handle.frameDurationUs
                     } else {
                         0L
                     }
@@ -468,13 +568,20 @@ object LosslessVideoTrimmer {
                 }
 
                 completedTargetDurationUs += targetSegDurationUs
-
-                onProgress(
-                    (completedTargetDurationUs.toFloat() / totalTargetDurationUs).coerceIn(0f, 0.99f),
-                    segIndex1Based,
-                    segments.size
-                )
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastProgressEmitClockMs >= PROGRESS_THROTTLE_MS || index == segments.lastIndex) {
+                    lastProgressEmitClockMs = nowMs
+                    onProgress(
+                        (completedTargetDurationUs.toFloat() / totalTargetDurationUs).coerceIn(0f, 0.99f),
+                        segIndex1Based,
+                        segments.size
+                    )
+                }
             }
+
+            // 立即释放最后一个源句柄
+            activeHandle?.closeQuietly()
+            activeHandle = null
 
             if (totalVideoSamplesWritten == 0 && totalAudioSamplesWritten == 0) {
                 throw IOException("选定时间范围内未读取到有效音视频帧，请调整片段后重试")
@@ -484,35 +591,111 @@ object LosslessVideoTrimmer {
             muxerStarted = false
             onProgress(1f, segments.size, segments.size)
         } finally {
+            activeHandle?.closeQuietly()
             if (muxer != null) {
                 if (muxerStarted) {
                     runCatching { muxer.stop() }
                 }
                 runCatching { muxer.release() }
             }
-            bundles.values.forEach { it.closeQuietly() }
+            runCatching { Process.setThreadPriority(prevThreadPriority) }
         }
     }
 
-    private fun openSourceBundle(context: Context, uri: Uri): SourceBundle {
-        val videoPfd = context.contentResolver.openFileDescriptor(uri, "r")
-            ?: throw IOException("无法打开视频文件: $uri")
-        var audioPfd: ParcelFileDescriptor? = null
-        var videoExtractor: MediaExtractor? = null
-        var audioExtractor: MediaExtractor? = null
+    /**
+     * 轻量级探测首段格式以配置 MediaMuxer（首段已确认音视频轨时立即返回，不预先遍历打开后续源视频）。
+     */
+    private suspend fun probeMuxConfiguration(
+        context: Context,
+        segments: List<VideoSegment>
+    ): ProbedMuxConfig {
+        var baseVideoFormat: MediaFormat? = null
+        var baseAudioFormat: MediaFormat? = null
+        var baseMime: String? = null
+        var baseW = 0
+        var baseH = 0
+        var rotation = 0
+        var maxBufSize = DEFAULT_BUFFER_SIZE
+        var foundAnyAudioSample = false
 
-        try {
-            videoExtractor = MediaExtractor().apply {
-                setDataSource(videoPfd.fileDescriptor)
+        val segmentsByUri = segments.groupBy { it.sourceUri }
+        var isFirst = true
+
+        for ((uri, uriSegments) in segmentsByUri) {
+            currentCoroutineContext().ensureActive()
+            val handle = openSingleExtractorHandle(context, uri)
+            try {
+                val vf = handle.videoFormat
+                val af = handle.audioFormat
+                maxBufSize = max(maxBufSize, computeInitialBufferSize(vf, af))
+
+                if (isFirst) {
+                    baseVideoFormat = vf
+                    if (vf != null) {
+                        baseMime = vf.getString(MediaFormat.KEY_MIME)
+                        val (w, h) = VideoMetadataReader.extractDisplayResolution(vf)
+                        baseW = w
+                        baseH = h
+                        rotation = readRotationDegrees(context, uri, vf)
+                    }
+                    isFirst = false
+                }
+
+                if (baseAudioFormat == null && af != null) {
+                    baseAudioFormat = af
+                }
+
+                if (!foundAnyAudioSample && handle.audioTrackIndex != -1) {
+                    handle.extractor.selectTrack(handle.audioTrackIndex)
+                    for (seg in uriSegments) {
+                        if (hasAnyAudioSampleInSegment(handle.extractor, seg)) {
+                            foundAnyAudioSample = true
+                            break
+                        }
+                    }
+                }
+
+                // 首段视频轨与音频轨均已就绪时立即结束探测，后续源视频在正式拷贝切换时按需懒加载
+                if (baseVideoFormat != null && foundAnyAudioSample) {
+                    break
+                }
+            } finally {
+                handle.closeQuietly()
             }
-            val primaryVideo = selectPrimaryVideoTrack(videoExtractor)
+        }
+
+        if (baseVideoFormat == null && baseAudioFormat == null) {
+            throw IOException("未在文件中检测到有效的视频或音频轨道")
+        }
+
+        return ProbedMuxConfig(
+            baseVideoFormat = baseVideoFormat,
+            baseVideoMime = baseMime,
+            baseWidth = baseW,
+            baseHeight = baseH,
+            baseAudioFormat = baseAudioFormat,
+            includeAudioTrack = baseAudioFormat != null && foundAnyAudioSample,
+            rotationDegrees = rotation,
+            initialBufferSize = maxBufSize.coerceAtMost(MAX_BUFFER_SIZE)
+        )
+    }
+
+    private fun openSingleExtractorHandle(context: Context, uri: Uri): ActiveSourceHandle {
+        val pfd = context.contentResolver.openFileDescriptor(uri, "r")
+            ?: throw IOException("无法打开视频文件: $uri")
+        var extractor: MediaExtractor? = null
+        try {
+            extractor = MediaExtractor().apply {
+                setDataSource(pfd.fileDescriptor)
+            }
+            val primaryVideo = selectPrimaryVideoTrack(extractor)
             val vIndex = primaryVideo?.first ?: -1
             val vFormat = primaryVideo?.second
 
             var aIndex = -1
             var aFormat: MediaFormat? = null
-            for (i in 0 until videoExtractor.trackCount) {
-                val f = videoExtractor.getTrackFormat(i)
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
                 val mime = f.getString(MediaFormat.KEY_MIME) ?: continue
                 if (mime.startsWith("audio/")) {
                     aIndex = i
@@ -536,52 +719,36 @@ object LosslessVideoTrimmer {
                 }
             }
 
-            if (vIndex != -1) {
-                videoExtractor.selectTrack(vIndex)
-            }
-            if (aIndex != -1) {
-                audioPfd = context.contentResolver.openFileDescriptor(uri, "r")
-                    ?: throw IOException("无法打开音频流: $uri")
-                audioExtractor = MediaExtractor().apply {
-                    setDataSource(audioPfd.fileDescriptor)
-                    selectTrack(aIndex)
-                }
-            }
-
-            return SourceBundle(
+            return ActiveSourceHandle(
                 uri = uri,
-                videoPfd = videoPfd,
-                videoExtractor = videoExtractor,
+                pfd = pfd,
+                extractor = extractor,
                 videoTrackIndex = vIndex,
                 videoFormat = vFormat,
-                audioPfd = audioPfd,
-                audioExtractor = audioExtractor,
                 audioTrackIndex = aIndex,
                 audioFormat = aFormat,
                 frameDurationUs = estimateFrameDurationUs(vFormat)
             )
         } catch (t: Throwable) {
-            runCatching { videoExtractor?.release() }
-            runCatching { audioExtractor?.release() }
-            runCatching { videoPfd.close() }
-            runCatching { audioPfd?.close() }
+            runCatching { extractor?.release() }
+            runCatching { pfd.close() }
             throw t
         }
     }
 
     private fun hasAnyAudioSampleInSegment(
-        audioExtractor: MediaExtractor,
+        extractor: MediaExtractor,
         segment: VideoSegment
     ): Boolean {
         val startUs = segment.startUs
         val endUs = segment.endUs
-        audioExtractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
         var probeSteps = 0
         while (probeSteps < 64) {
-            val t = audioExtractor.sampleTime
+            val t = extractor.sampleTime
             if (t < 0L || t >= endUs) break
             if (t >= startUs) return true
-            if (!audioExtractor.advance()) break
+            if (!extractor.advance()) break
             probeSteps++
         }
         return false
@@ -627,12 +794,8 @@ object LosslessVideoTrimmer {
     }
 
     private fun computeInitialBufferSize(videoFormat: MediaFormat?, audioFormat: MediaFormat?): Int {
-        val videoMax = videoFormat?.let {
-            if (it.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) it.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
-        } ?: 0
-        val audioMax = audioFormat?.let {
-            if (it.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) it.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE) else 0
-        } ?: 0
+        val videoMax = videoFormat?.let { getIntSafe(it, MediaFormat.KEY_MAX_INPUT_SIZE) } ?: 0
+        val audioMax = audioFormat?.let { getIntSafe(it, MediaFormat.KEY_MAX_INPUT_SIZE) } ?: 0
         return max(DEFAULT_BUFFER_SIZE, max(videoMax, audioMax)).coerceAtMost(MAX_BUFFER_SIZE)
     }
 

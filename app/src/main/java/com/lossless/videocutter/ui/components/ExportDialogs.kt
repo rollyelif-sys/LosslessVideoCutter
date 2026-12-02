@@ -1,23 +1,42 @@
 package com.lossless.videocutter.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -26,178 +45,481 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lossless.videocutter.model.CompatibilityItemRow
 import com.lossless.videocutter.model.ExportResult
-import com.lossless.videocutter.model.ExportState
+import com.lossless.videocutter.model.ExportTask
+import com.lossless.videocutter.model.ExportTaskStatus
+import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.util.FormatUtils
 import java.util.Locale
 import kotlin.math.roundToInt
 
+/**
+ * 点击「开始无损导出」后弹出的非阻塞快捷操作浮条（约 5 秒自动收起）：
+ * 支持一键重置编辑器并打开选片页切下一个视频，或留在当前页继续微调。
+ */
 @Composable
-fun ExportStateDialog(
-    exportState: ExportState,
-    onCancelExport: () -> Unit,
-    onDismiss: () -> Unit,
-    onPlayOutput: (ExportResult) -> Unit
+fun EnqueuedQuickSwitchBanner(
+    visible: Boolean,
+    activeQueueCount: Int,
+    onPickNextVideo: () -> Unit,
+    onStayHere: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    when (exportState) {
-        ExportState.Idle -> Unit
-
-        is ExportState.Exporting -> {
-            val percent = (exportState.progress * 100f).roundToInt().coerceIn(0, 100)
-            AlertDialog(
-                onDismissRequest = { /* 导出中禁止误触关闭 */ },
-                shape = RoundedCornerShape(18.dp),
-                title = {
+    AnimatedVisibility(
+        visible = visible,
+        enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
+        modifier = modifier
+    ) {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = Color(0xFF1E293B),
+            tonalElevation = 8.dp,
+            shadowElevation = 8.dp,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text(
-                        text = "正在无损流复制导出…",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
+                        text = "✓ 已加入后台导出队列",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF4ADE80)
                     )
-                },
-                text = {
-                    Column(modifier = Modifier.fillMaxWidth()) {
+                    if (activeQueueCount > 0) {
                         Text(
-                            text = "当前进度：$percent%（第 ${exportState.currentSegment} / ${exportState.totalSegments} 段）",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface
+                            text = "后台处理中 ($activeQueueCount)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFCBD5E1)
                         )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        LinearProgressIndicator(
-                            progress = { exportState.progress.coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "直接复制原始音视频比特流，不进行重新编码",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                confirmButton = {
-                    TextButton(onClick = onCancelExport) {
-                        Text(text = "取消导出", color = MaterialTheme.colorScheme.error)
                     }
                 }
-            )
-        }
 
-        is ExportState.Success -> {
-            val result = exportState.result
-            val reductionText = if (result.originalSizeBytes > 0L && result.outputSizeBytes > 0L) {
-                val deltaPct = (1.0 - result.outputSizeBytes.toDouble() / result.originalSizeBytes.toDouble()) * 100.0
-                if (deltaPct >= 0.0) {
-                    String.format(Locale.US, "（原 %s，体积减少 %.1f%%）", FormatUtils.formatFileSizeMb(result.originalSizeBytes), deltaPct)
-                } else {
-                    String.format(Locale.US, "（原 %s）", FormatUtils.formatFileSizeMb(result.originalSizeBytes))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = onPickNextVideo,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1.15f)
+                    ) {
+                        Text(
+                            text = "选下一个视频",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onStayHere,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = "留在此页微调",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White
+                        )
+                    }
                 }
-            } else {
-                ""
+            }
+        }
+    }
+}
+
+/**
+ * 顶部「导出任务」胶囊点击展开的非阻塞导出任务队列面板（ModalBottomSheet）：
+ * 分区展示「进行中」「排队中」「已完成 / 失败」。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ExportQueueBottomSheet(
+    tasks: List<ExportTask>,
+    onCancelRunningTask: (String) -> Unit,
+    onRemoveQueuedTask: (String) -> Unit,
+    onClearFinishedTasks: () -> Unit,
+    onPlayOutput: (ExportResult) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    val runningTasks = tasks.filter { it.status == ExportTaskStatus.RUNNING }
+    val queuedTasks = tasks.filter { it.status == ExportTaskStatus.QUEUED }
+    val finishedTasks = tasks
+        .filter {
+            it.status == ExportTaskStatus.COMPLETED ||
+                it.status == ExportTaskStatus.FAILED ||
+                it.status == ExportTaskStatus.CANCELLED
+        }
+        .asReversed()
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "导出任务列表",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "单任务串行零重编码 · 切后台或锁屏不中断",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (finishedTasks.isNotEmpty()) {
+                    TextButton(onClick = onClearFinishedTasks) {
+                        Text(
+                            text = "清空已完成",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
             }
 
-            AlertDialog(
-                onDismissRequest = onDismiss,
-                shape = RoundedCornerShape(18.dp),
-                title = {
+            Spacer(modifier = Modifier.height(10.dp))
+
+            if (tasks.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 36.dp),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(
-                        text = "无损导出完成",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary
+                        text = "当前暂无导出任务，剪辑完成后点击「开始无损导出」即可加入后台队列",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                },
-                text = {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        ResultRow(label = "导出耗时", value = FormatUtils.formatElapsedSeconds(result.elapsedMs))
-                        ResultRow(
-                            label = "最终大小",
-                            value = "${FormatUtils.formatFileSizeMb(result.outputSizeBytes)}$reductionText"
-                        )
-                        ResultRow(
-                            label = "合并信息",
-                            value = if (result.sourceVideoCount > 1) {
-                                "${result.sourceVideoCount} 个源视频 · 共 ${result.segmentCount} 段无损拼接"
-                            } else {
-                                "共 ${result.segmentCount} 段无损拼接"
-                            }
-                        )
-                        ResultRow(label = "保存路径", value = result.displayPath)
-                        Text(
-                            text = "已自动刷新系统相册，可在「相册 / 视频」中直接查看。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (runningTasks.isNotEmpty()) {
+                        item(key = "header_running") {
+                            QueueSectionHeader(title = "进行中 (${runningTasks.size})")
+                        }
+                        items(runningTasks, key = { it.taskId }) { task ->
+                            RunningTaskCard(
+                                task = task,
+                                onCancel = { onCancelRunningTask(task.taskId) }
+                            )
+                        }
                     }
-                },
-                confirmButton = {
-                    Button(
-                        onClick = { onPlayOutput(result) },
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text(text = "直接播放")
+
+                    if (queuedTasks.isNotEmpty()) {
+                        item(key = "header_queued") {
+                            QueueSectionHeader(title = "排队中 (${queuedTasks.size})")
+                        }
+                        items(queuedTasks, key = { it.taskId }) { task ->
+                            QueuedTaskCard(
+                                task = task,
+                                onRemove = { onRemoveQueuedTask(task.taskId) }
+                            )
+                        }
                     }
-                },
-                dismissButton = {
-                    OutlinedButton(
-                        onClick = onDismiss,
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text(text = "完成")
+
+                    if (finishedTasks.isNotEmpty()) {
+                        item(key = "header_finished") {
+                            QueueSectionHeader(title = "已完成 / 失败 (${finishedTasks.size})")
+                        }
+                        items(finishedTasks, key = { it.taskId }) { task ->
+                            FinishedTaskCard(
+                                task = task,
+                                onPlayOutput = onPlayOutput
+                            )
+                        }
                     }
                 }
-            )
+            }
         }
+    }
+}
 
-        is ExportState.Error -> {
-            AlertDialog(
-                onDismissRequest = onDismiss,
-                shape = RoundedCornerShape(18.dp),
-                title = {
+@Composable
+private fun QueueSectionHeader(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.labelLarge,
+        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(top = 4.dp)
+    )
+}
+
+@Composable
+private fun RunningTaskCard(
+    task: ExportTask,
+    onCancel: () -> Unit
+) {
+    val pct = (task.progress * 100f).roundToInt().coerceIn(0, 100)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "导出失败",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
+                        text = task.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "进度 $pct% · 第 ${task.currentSegment} / ${task.totalSegments} 段",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                TextButton(
+                    onClick = onCancel,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Text(
+                        text = "取消",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.error
                     )
-                },
-                text = {
-                    Text(
-                        text = exportState.message,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                },
-                confirmButton = {
-                    Button(onClick = onDismiss) {
-                        Text(text = "知道了")
-                    }
                 }
+            }
+
+            LinearProgressIndicator(
+                progress = { task.progress.coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth()
             )
         }
     }
 }
 
 @Composable
-private fun ResultRow(label: String, value: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+private fun QueuedTaskCard(
+    task: ExportTask,
+    onRemove: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Text(
-            text = "$label：",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            text = value,
-            style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f)
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = task.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "预计时长 ${FormatUtils.formatTimePrecise(task.estimatedDurationMs)} · 约 ${FormatUtils.formatFileSizeMb(task.estimatedSizeBytes)} · 共 ${task.totalSegments} 段",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            OutlinedButton(
+                onClick = onRemove,
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "移出队列",
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FinishedTaskCard(
+    task: ExportTask,
+    onPlayOutput: (ExportResult) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        when (task.status) {
+            ExportTaskStatus.COMPLETED -> {
+                val res = task.result
+                val reductionText = if (res != null && res.originalSizeBytes > 0L && res.outputSizeBytes > 0L) {
+                    val deltaPct = (1.0 - res.outputSizeBytes.toDouble() / res.originalSizeBytes.toDouble()) * 100.0
+                    if (deltaPct >= 0.0) {
+                        String.format(Locale.US, "（减少 %.1f%%）", deltaPct)
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = res?.displayName ?: task.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        if (res != null) {
+                            Text(
+                                text = "耗时 ${FormatUtils.formatElapsedSeconds(res.elapsedMs)} · 大小 ${FormatUtils.formatFileSizeMb(res.outputSizeBytes)}$reductionText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF4ADE80)
+                            )
+                            Text(
+                                text = res.displayPath,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    if (res != null) {
+                        FilledTonalButton(
+                            onClick = { onPlayOutput(res) },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        ) {
+                            Text(
+                                text = "播放",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+
+            ExportTaskStatus.FAILED, ExportTaskStatus.CANCELLED -> {
+                val isCancelled = task.status == ExportTaskStatus.CANCELLED
+                val badgeText = if (isCancelled) "已取消" else "导出失败"
+                val badgeColor = if (isCancelled) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.error
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = task.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = badgeText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = badgeColor
+                        )
+                    }
+                    if (!task.errorMessage.isNullOrBlank()) {
+                        Text(
+                            text = task.errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = badgeColor
+                        )
+                    }
+                }
+            }
+
+            else -> Unit
+        }
     }
 }
 
@@ -300,7 +622,8 @@ fun CoverPreviewDialog(
 
 @Composable
 fun IncompatibilityAlertDialog(
-    message: String,
+    reports: List<VideoIncompatibilityReport>,
+    extraErrorNotes: List<String> = emptyList(),
     onDismiss: () -> Unit
 ) {
     AlertDialog(
@@ -308,18 +631,82 @@ fun IncompatibilityAlertDialog(
         shape = RoundedCornerShape(18.dp),
         title = {
             Text(
-                text = "无法无损合并",
+                text = "参数不一致，无法无损合并",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.error
             )
         },
         text = {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "纯流复制（零重编码）要求合并视频的底层轨道参数一致，标红项为不匹配参数：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                reports.forEach { report ->
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "对比文件：${report.candidateVideoName}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+
+                        // 表头：参数 | 当前基准视频 | 新选视频
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "参数项",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(0.9f)
+                            )
+                            Text(
+                                text = "当前基准视频",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1.05f)
+                            )
+                            Text(
+                                text = "新选视频",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1.05f)
+                            )
+                        }
+
+                        report.rows.forEach { row ->
+                            ComparisonParamRow(row = row)
+                        }
+                    }
+                }
+
+                extraErrorNotes.forEach { note ->
+                    Text(
+                        text = note,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
         },
         confirmButton = {
             Button(
@@ -330,4 +717,50 @@ fun IncompatibilityAlertDialog(
             }
         }
     )
+}
+
+@Composable
+private fun ComparisonParamRow(row: CompatibilityItemRow) {
+    val rowBg = if (row.isMatched) {
+        Color.Transparent
+    } else {
+        MaterialTheme.colorScheme.error.copy(alpha = 0.16f)
+    }
+    val valueColor = if (row.isMatched) {
+        MaterialTheme.colorScheme.onSurface
+    } else {
+        MaterialTheme.colorScheme.error
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .background(rowBg)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = (if (row.isMatched) "✓ " else "✗ ") + row.paramName,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (row.isMatched) FontWeight.Normal else FontWeight.Bold,
+            color = valueColor,
+            modifier = Modifier.weight(0.9f)
+        )
+        Text(
+            text = row.baseValue,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (row.isMatched) FontWeight.Normal else FontWeight.SemiBold,
+            color = valueColor,
+            modifier = Modifier.weight(1.05f)
+        )
+        Text(
+            text = row.candidateValue,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = if (row.isMatched) FontWeight.Normal else FontWeight.Bold,
+            color = valueColor,
+            modifier = Modifier.weight(1.05f)
+        )
+    }
 }

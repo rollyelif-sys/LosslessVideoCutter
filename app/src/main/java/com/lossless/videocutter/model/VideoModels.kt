@@ -15,11 +15,9 @@ data class VideoInfo(
     val fileSizeBytes: Long,
     val averageBitrateBps: Long,
     val videoMime: String? = null,
-    val videoCsdFingerprint: String = "",
     val audioMime: String? = null,
     val audioSampleRate: Int = 0,
-    val audioChannelCount: Int = 0,
-    val audioCsdFingerprint: String = ""
+    val audioChannelCount: Int = 0
 ) {
     val effectiveWidth: Int
         get() = if (rotationDegrees == 90 || rotationDegrees == 270) height else width
@@ -27,6 +25,25 @@ data class VideoInfo(
     val effectiveHeight: Int
         get() = if (rotationDegrees == 90 || rotationDegrees == 270) width else height
 }
+
+/**
+ * 不兼容对比表中的单行参数对比项。
+ */
+data class CompatibilityItemRow(
+    val paramName: String,
+    val baseValue: String,
+    val candidateValue: String,
+    val isMatched: Boolean
+)
+
+/**
+ * 单个新选视频与当前基准视频的逐项参数对比结果。
+ */
+data class VideoIncompatibilityReport(
+    val baseVideoName: String,
+    val candidateVideoName: String,
+    val rows: List<CompatibilityItemRow>
+)
 
 /**
  * 支持多视频来源的剪辑片段模型（时间单位统一使用微秒 Us，并提供毫秒便捷属性）。
@@ -68,14 +85,32 @@ data class ExportResult(
     val sourceVideoCount: Int = 1
 )
 
-sealed interface ExportState {
-    data object Idle : ExportState
-    data class Exporting(
-        val progress: Float,
-        val currentSegment: Int,
-        val totalSegments: Int
-    ) : ExportState
-
-    data class Success(val result: ExportResult) : ExportState
-    data class Error(val message: String) : ExportState
+enum class ExportTaskStatus {
+    QUEUED,
+    RUNNING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
 }
+
+/**
+ * 不可变导出任务快照（与前台编辑器状态彻底解耦）。
+ */
+data class ExportTask(
+    val taskId: String,
+    val title: String,
+    val primaryVideoInfo: VideoInfo,
+    val totalOriginalSizeBytes: Long,
+    val segments: List<VideoSegment>,
+    val coverSourceUri: Uri?,
+    val coverKeyframeUs: Long?,
+    val estimatedDurationMs: Long,
+    val estimatedSizeBytes: Long,
+    val status: ExportTaskStatus = ExportTaskStatus.QUEUED,
+    val progress: Float = 0f,
+    val currentSegment: Int = 1,
+    val totalSegments: Int = 1,
+    val result: ExportResult? = null,
+    val errorMessage: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis()
+)

@@ -1,5 +1,6 @@
 package com.lossless.videocutter.ui.components
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -10,10 +11,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -22,11 +25,16 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lossless.videocutter.model.ExportTask
+import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.util.FormatUtils
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -36,6 +44,9 @@ fun VideoInfoHeader(
     totalOriginalDurationMs: Long,
     totalOriginalSizeBytes: Long,
     isLoading: Boolean,
+    exportTasks: List<ExportTask>,
+    recentAllCompletedHighlight: Boolean,
+    onOpenExportQueue: () -> Unit,
     onOpenLocalPickerNew: () -> Unit,
     onOpenLocalPickerAppend: () -> Unit,
     onPickFromSaf: () -> Unit,
@@ -71,7 +82,7 @@ fun VideoInfoHeader(
                     if (primaryVideo == null) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (isLoading) "正在读取视频元数据…" else "纯原生流复制 · 100% 离线 · 支持多视频合并",
+                            text = if (isLoading) "正在读取视频元数据…" else "纯原生流复制 · 边剪边导队列 · 100% 离线",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -80,8 +91,15 @@ fun VideoInfoHeader(
 
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.padding(start = 8.dp)
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 6.dp)
                 ) {
+                    ExportQueueStatusPill(
+                        tasks = exportTasks,
+                        recentAllCompletedHighlight = recentAllCompletedHighlight,
+                        onClick = onOpenExportQueue
+                    )
+
                     if (primaryVideo != null) {
                         Button(
                             onClick = onOpenLocalPickerAppend,
@@ -142,6 +160,92 @@ fun VideoInfoHeader(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * 顶部常驻「导出任务」状态胶囊：
+ * - 有任务进行或排队时：迷你进度环 + `导出中 45% (1/3)`；
+ * - 队列刚全部完成时：短暂绿色成功态 `✓ 已完成 (N)`；
+ * - 空闲或存在历史记录时：常驻紧凑胶囊入口，点击打开导出任务列表。
+ */
+@Composable
+private fun ExportQueueStatusPill(
+    tasks: List<ExportTask>,
+    recentAllCompletedHighlight: Boolean,
+    onClick: () -> Unit
+) {
+    val runningTask = tasks.firstOrNull { it.status == ExportTaskStatus.RUNNING }
+    val runningCount = if (runningTask != null) 1 else 0
+    val queuedCount = tasks.count { it.status == ExportTaskStatus.QUEUED }
+    val completedCount = tasks.count { it.status == ExportTaskStatus.COMPLETED }
+    val failedCount = tasks.count { it.status == ExportTaskStatus.FAILED }
+    val activeCount = runningCount + queuedCount
+
+    val containerColor: Color
+    val contentColor: Color
+    val labelText: String
+
+    when {
+        activeCount > 0 -> {
+            val pct = ((runningTask?.progress ?: 0f) * 100f).roundToInt().coerceIn(0, 100)
+            val currentIdx = completedCount + 1
+            val batchTotal = completedCount + activeCount
+            containerColor = MaterialTheme.colorScheme.primaryContainer
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+            labelText = "导出中 $pct% ($currentIdx/$batchTotal)"
+        }
+        failedCount > 0 -> {
+            containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.18f)
+            contentColor = MaterialTheme.colorScheme.error
+            labelText = "导出任务 ($failedCount 失败)"
+        }
+        recentAllCompletedHighlight && completedCount > 0 -> {
+            containerColor = Color(0xFF14532D)
+            contentColor = Color(0xFF4ADE80)
+            labelText = "✓ 已完成 ($completedCount)"
+        }
+        completedCount > 0 -> {
+            containerColor = MaterialTheme.colorScheme.surface
+            contentColor = MaterialTheme.colorScheme.primary
+            labelText = "导出任务 ($completedCount)"
+        }
+        else -> {
+            containerColor = MaterialTheme.colorScheme.surface
+            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+            labelText = "导出任务"
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = containerColor,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            if (activeCount > 0) {
+                CircularProgressIndicator(
+                    progress = { (runningTask?.progress ?: 0f).coerceIn(0.05f, 1f) },
+                    modifier = Modifier.size(13.dp),
+                    strokeWidth = 2.dp,
+                    color = contentColor,
+                    trackColor = contentColor.copy(alpha = 0.25f)
+                )
+            }
+            Text(
+                text = labelText,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                color = contentColor
+            )
         }
     }
 }
