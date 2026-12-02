@@ -12,8 +12,8 @@ android {
         applicationId = "com.lossless.videocutter"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "2.3.1"
+        versionCode = 19
+        versionName = "2.4.0"
 
         ndk {
             abiFilters += "arm64-v8a"

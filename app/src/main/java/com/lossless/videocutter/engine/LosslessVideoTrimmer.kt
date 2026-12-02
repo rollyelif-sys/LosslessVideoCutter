@@ -303,8 +303,15 @@ object LosslessVideoTrimmer {
                 val aTrack = if (dstAudioTrackIndex != -1) handle.audioTrackIndex else -1
 
                 val segIndex1Based = index + 1
-                val targetStartUs = segment.startUs
-                val targetEndUs = segment.endUs
+                val targetStartUs = segment.resolvedStartUs
+                val targetEndUs = segment.resolvedEndUs
+                // 若非微秒精确切点（由毫秒换算而来），起点加 +1.5ms 容差避免 0.x ms 舍入误差倒退至上一关键帧；
+                // 若为精确微秒切点，加 +500us 稳定命中该 I 帧本身
+                val seekStartUs = if (segment.exactStartUs != null) {
+                    (targetStartUs + 500L).coerceAtMost((targetEndUs - 1L).coerceAtLeast(targetStartUs))
+                } else {
+                    (targetStartUs + 1_500L).coerceAtMost((targetEndUs - 1L).coerceAtLeast(targetStartUs))
+                }
                 val targetSegDurationUs = (targetEndUs - targetStartUs).coerceAtLeast(1L)
 
                 val isSameSourceChronological = prevSourceUri == segment.sourceUri &&
@@ -321,9 +328,9 @@ object LosslessVideoTrimmer {
                 var skipSegmentBecauseSameGop = false
 
                 if (vTrack != -1 && dstVideoTrackIndex != -1) {
-                    // 先仅选中视频轨做关键帧精准定位（避免同时选中音轨时 sampleTime 落到音频包上）
+                    // 先仅选中视频轨做关键帧精准定位（带 +1.5ms/+0.5ms 容差防 0.x ms 误差倒退至上一关键帧）
                     extractor.selectTrack(vTrack)
-                    extractor.seekTo(targetStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    extractor.seekTo(seekStartUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     var firstVideoTime = extractor.sampleTime
 
                     if (firstVideoTime >= 0L && prevActualVideoEndUs >= 0L && firstVideoTime < prevActualVideoEndUs) {

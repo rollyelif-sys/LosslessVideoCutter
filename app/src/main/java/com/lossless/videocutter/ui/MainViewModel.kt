@@ -14,6 +14,9 @@ import com.lossless.videocutter.engine.KeyframeIndexCache
 import com.lossless.videocutter.engine.LocalVideoRepository
 import com.lossless.videocutter.engine.LosslessVideoTrimmer
 import com.lossless.videocutter.engine.MediaStoreExporter
+import com.lossless.videocutter.engine.SmartKeyframeAnalyzer
+import com.lossless.videocutter.engine.SmartKeyframeResult
+import com.lossless.videocutter.engine.ThumbnailCacheManager
 import com.lossless.videocutter.engine.ValidatedEditorDraft
 import com.lossless.videocutter.engine.VideoMetadataReader
 import com.lossless.videocutter.engine.VideoThumbnailExtractor
@@ -23,6 +26,7 @@ import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.model.QueueThermalState
+import com.lossless.videocutter.model.SmartKeyframeLevel
 import com.lossless.videocutter.model.SpecAnalysisResult
 import com.lossless.videocutter.model.StoragePrecheckResult
 import com.lossless.videocutter.model.VideoIncompatibilityReport
@@ -74,6 +78,9 @@ data class MainUiState(
     val dpPerSecond: Float = 24f,
     val thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>> = emptyMap(),
     val keyframesByUri: Map<Uri, LongArray> = emptyMap(),
+    val smartKeyframesByUri: Map<Uri, SmartKeyframeResult> = emptyMap(),
+    val smartKeyframeLevel: SmartKeyframeLevel = SmartKeyframeLevel.BALANCED,
+    val snapToKeyframeEnabled: Boolean = true,
     val coverSourceUri: Uri? = null,
     val coverKeyframeUs: Long? = null,
     val coverPreviewBitmap: ImageBitmap? = null,
@@ -587,6 +594,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 dpPerSecond = 24f,
                 thumbnailsByUri = emptyMap(),
                 keyframesByUri = emptyMap(),
+                smartKeyframesByUri = emptyMap(),
                 coverSourceUri = null,
                 coverKeyframeUs = null,
                 coverPreviewBitmap = null,
@@ -623,8 +631,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 // 导入后延迟 300ms 让 ExoPlayer 优先完成首帧渲染，避免与硬件解码器通道争抢
                 delay(300L)
+                val appCtx = getApplication<Application>()
                 val keyframes = KeyframeIndexCache.getOrBuild(
-                    context = getApplication(),
+                    context = appCtx,
                     uri = uri,
                     durationUs = info.durationMs * 1000L
                 )
@@ -632,6 +641,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { state ->
                     if (state.videoSources.any { it.uri == uri }) {
                         state.copy(keyframesByUri = state.keyframesByUri + (uri to keyframes))
+                    } else {
+                        state
+                    }
+                }
+
+                // 错峰执行纯本地视觉+音频智能筛帧（受 Semaphore(1) 与 isScrubbingFlow 保护，绝不阻塞 UI 与预览）
+                delay(400L)
+                if (currentProjectSessionId != sessionSnapshot) return@launch
+                val lastMod = ThumbnailCacheManager.resolveLastModified(appCtx, uri)
+                val smartResult = SmartKeyframeAnalyzer.analyzeOrGet(
+                    context = appCtx,
+                    uri = uri,
+                    fileSize = info.fileSizeBytes,
+                    lastModified = lastMod,
+                    allSyncUs = keyframes,
+                    isScrubbingFlow = _isScrubbing
+                )
+                if (currentProjectSessionId != sessionSnapshot) return@launch
+                _uiState.update { state ->
+                    if (state.videoSources.any { it.uri == uri }) {
+                        state.copy(smartKeyframesByUri = state.smartKeyframesByUri + (uri to smartResult))
                     } else {
                         state
                     }
@@ -647,21 +677,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         keyframeJobs[uri] = job
     }
 
+    fun cycleSmartKeyframeLevel() {
+        val next = _uiState.value.smartKeyframeLevel.next()
+        _uiState.update {
+            it.copy(
+                smartKeyframeLevel = next,
+                toastMessage = when (next) {
+                    SmartKeyframeLevel.BALANCED -> "智能筛帧：均衡（突出转场与画面变化）"
+                    SmartKeyframeLevel.COMPACT -> "智能筛帧：精简（仅保留大转场与高能点）"
+                    SmartKeyframeLevel.ALL -> "智能筛帧：全部（逐关键帧步进）"
+                }
+            )
+        }
+    }
+
+    fun toggleSnapToKeyframe() {
+        val next = !_uiState.value.snapToKeyframeEnabled
+        _uiState.update {
+            it.copy(
+                snapToKeyframeEnabled = next,
+                toastMessage = if (next) "已开启分割自动吸附关键帧" else "已关闭分割自动吸附"
+            )
+        }
+    }
+
+    private fun resolveStepKeyframes(state: MainUiState, uri: Uri): LongArray? {
+        if (state.smartKeyframeLevel != SmartKeyframeLevel.ALL) {
+            state.smartKeyframesByUri[uri]?.forLevel(state.smartKeyframeLevel)
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+        }
+        return state.keyframesByUri[uri]
+    }
+
     /**
-     * 「上一关键帧」步进微调（支持同段二分查找与平滑跨段跳转）。
+     * 「上一关键帧」步进微调（开启智能筛帧时在 smartSyncUs 重点帧中二分跳转；向上取整 +1ms 零偏差定位）。
      */
     fun stepToPreviousKeyframe(currentEditedMs: Long): Long? {
         val state = _uiState.value
         val mapping = state.mapEditedToSource(currentEditedMs) ?: return null
         val seg = mapping.segment
-        val keyframes = state.keyframesByUri[seg.sourceUri]
+        val keyframes = resolveStepKeyframes(state, seg.sourceUri)
 
         if (keyframes != null && keyframes.isNotEmpty()) {
             val currentSourceUs = mapping.sourcePosMs * 1000L
             val prevKfUs = KeyframeIndexCache.findStrictlyPreviousSyncUs(keyframes, currentSourceUs)
-            if (prevKfUs != null && prevKfUs >= seg.startUs) {
-                val targetEditedMs = mapping.editedStartMs + ((prevKfUs - seg.startUs) / 1000L)
-                return targetEditedMs.coerceIn(0L, state.editedDurationMs)
+            if (prevKfUs != null && prevKfUs >= seg.resolvedStartUs) {
+                val relMs = KeyframeIndexCache.syncUsToPreviewMs(
+                    syncUs = prevKfUs - seg.resolvedStartUs,
+                    minMs = 0L,
+                    maxMs = seg.durationMs
+                )
+                return (mapping.editedStartMs + relMs).coerceIn(0L, state.editedDurationMs)
             }
         }
 
@@ -676,15 +743,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val prevSeg = state.segments[prevIdx]
             var prevEditedStart = 0L
             for (i in 0 until prevIdx) prevEditedStart += state.segments[i].durationMs
-            val prevKeyframes = state.keyframesByUri[prevSeg.sourceUri]
+            val prevKeyframes = resolveStepKeyframes(state, prevSeg.sourceUri)
             if (prevKeyframes != null && prevKeyframes.isNotEmpty()) {
                 val lastKfInPrev = KeyframeIndexCache.findStrictlyPreviousSyncUs(
                     prevKeyframes,
-                    prevSeg.endUs
+                    prevSeg.resolvedEndUs
                 )
-                if (lastKfInPrev != null && lastKfInPrev >= prevSeg.startUs) {
-                    return (prevEditedStart + (lastKfInPrev - prevSeg.startUs) / 1000L)
-                        .coerceIn(0L, state.editedDurationMs)
+                if (lastKfInPrev != null && lastKfInPrev >= prevSeg.resolvedStartUs) {
+                    val relMs = KeyframeIndexCache.syncUsToPreviewMs(
+                        syncUs = lastKfInPrev - prevSeg.resolvedStartUs,
+                        minMs = 0L,
+                        maxMs = prevSeg.durationMs
+                    )
+                    return (prevEditedStart + relMs).coerceIn(0L, state.editedDurationMs)
                 }
             }
             return prevEditedStart
@@ -694,20 +765,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 「下一关键帧」步进微调（支持同段二分查找与平滑跨段跳转）。
+     * 「下一关键帧」步进微调（开启智能筛帧时在 smartSyncUs 重点帧中二分跳转；向上取整 +1ms 零偏差定位）。
      */
     fun stepToNextKeyframe(currentEditedMs: Long): Long? {
         val state = _uiState.value
         val mapping = state.mapEditedToSource(currentEditedMs) ?: return null
         val seg = mapping.segment
-        val keyframes = state.keyframesByUri[seg.sourceUri]
+        val keyframes = resolveStepKeyframes(state, seg.sourceUri)
 
         if (keyframes != null && keyframes.isNotEmpty()) {
             val currentSourceUs = mapping.sourcePosMs * 1000L
             val nextKfUs = KeyframeIndexCache.findStrictlyNextSyncUs(keyframes, currentSourceUs)
-            if (nextKfUs != null && nextKfUs < seg.endUs) {
-                val targetEditedMs = mapping.editedStartMs + ((nextKfUs - seg.startUs) / 1000L)
-                return targetEditedMs.coerceIn(0L, state.editedDurationMs)
+            if (nextKfUs != null && nextKfUs < seg.resolvedEndUs) {
+                val relMs = KeyframeIndexCache.syncUsToPreviewMs(
+                    syncUs = nextKfUs - seg.resolvedStartUs,
+                    minMs = 0L,
+                    maxMs = seg.durationMs
+                )
+                return (mapping.editedStartMs + relMs).coerceIn(0L, state.editedDurationMs)
             }
         }
 
@@ -716,16 +791,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val nextIdx = mapping.segmentIndex + 1
             val nextSeg = state.segments[nextIdx]
             val nextEditedStart = mapping.editedEndMs
-            val nextKeyframes = state.keyframesByUri[nextSeg.sourceUri]
+            val nextKeyframes = resolveStepKeyframes(state, nextSeg.sourceUri)
             if (nextKeyframes != null && nextKeyframes.isNotEmpty()) {
                 val firstKfInNext = KeyframeIndexCache.findStrictlyNextSyncUs(
                     nextKeyframes,
-                    nextSeg.startUs - 1_000L,
+                    nextSeg.resolvedStartUs - 1_000L,
                     toleranceUs = 0L
                 )
-                if (firstKfInNext != null && firstKfInNext < nextSeg.endUs) {
-                    return (nextEditedStart + (firstKfInNext - nextSeg.startUs) / 1000L)
-                        .coerceIn(0L, state.editedDurationMs)
+                if (firstKfInNext != null && firstKfInNext < nextSeg.resolvedEndUs) {
+                    val relMs = KeyframeIndexCache.syncUsToPreviewMs(
+                        syncUs = firstKfInNext - nextSeg.resolvedStartUs,
+                        minMs = 0L,
+                        maxMs = nextSeg.durationMs
+                    )
+                    return (nextEditedStart + relMs).coerceIn(0L, state.editedDurationMs)
                 }
             }
             return nextEditedStart.coerceIn(0L, state.editedDurationMs)
@@ -1052,24 +1131,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun splitAtPlayhead() {
+    /**
+     * 在当前播放头位置分割片段：
+     * - 当「吸附关键帧」开启且为无损直拷模式时，从完整 allSyncUs 中吸附至最近真实关键帧，
+     *   写入 exactStartUs/exactEndUs 并返回吸附后的预览时间（供 MainScreen 对齐画面与触感反馈）。
+     */
+    fun splitAtPlayhead(): Long? {
         val state = _uiState.value
-        val mapping = state.mapEditedToSource(state.editedPositionMs) ?: return
+        val mapping = state.mapEditedToSource(state.editedPositionMs) ?: return null
         val target = mapping.segment
-        val splitUs = target.startUs + mapping.offsetInSegmentMs * 1000L
+        val rawSplitUs = target.resolvedStartUs + mapping.offsetInSegmentMs * 1000L
 
-        if (splitUs - target.startUs < 200_000L || target.endUs - splitUs < 200_000L) {
+        val shouldSnap = state.snapToKeyframeEnabled && state.exportMode != ExportMode.COMPATIBLE_TRANSCODE
+        val allKeyframes = if (shouldSnap) state.keyframesByUri[target.sourceUri] else null
+        val snappedSyncUs = if (allKeyframes != null && allKeyframes.isNotEmpty()) {
+            KeyframeIndexCache.findClosestSyncUs(allKeyframes, rawSplitUs)
+        } else {
+            null
+        }
+
+        val useSnapped = snappedSyncUs != null &&
+            (snappedSyncUs - target.resolvedStartUs >= 150_000L) &&
+            (target.resolvedEndUs - snappedSyncUs >= 150_000L)
+        val splitUs = if (useSnapped) snappedSyncUs!! else rawSplitUs
+
+        if (splitUs - target.resolvedStartUs < 150_000L || target.resolvedEndUs - splitUs < 150_000L) {
             _uiState.update { it.copy(toastMessage = "指针太靠近片段边缘，请移动后再分割") }
-            return
+            return null
         }
 
         val leftSeg = target.copy(
             id = segmentIdGenerator.getAndIncrement(),
-            endUs = splitUs
+            endUs = splitUs,
+            exactEndUs = if (useSnapped) splitUs else null
         )
         val rightSeg = target.copy(
             id = segmentIdGenerator.getAndIncrement(),
-            startUs = splitUs
+            startUs = splitUs,
+            exactStartUs = if (useSnapped) splitUs else null
         )
 
         val newSegments = state.segments.toMutableList().apply {
@@ -1078,16 +1177,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             add(mapping.segmentIndex, leftSeg)
         }
 
+        val alignedEditedMs = if (useSnapped) {
+            val relMs = KeyframeIndexCache.syncUsToPreviewMs(
+                syncUs = splitUs - target.resolvedStartUs,
+                minMs = 0L,
+                maxMs = target.durationMs
+            )
+            (mapping.editedStartMs + relMs).coerceIn(0L, state.editedDurationMs)
+        } else {
+            state.editedPositionMs
+        }
+
+        val toast = if (useSnapped) {
+            "已吸附关键帧分割（共 ${newSegments.size} 段）"
+        } else {
+            "已分割，当前共 ${newSegments.size} 段"
+        }
+
         _uiState.update {
             it.copy(
                 segments = newSegments,
                 selectedSegmentId = rightSeg.id,
+                editedPositionMs = alignedEditedMs,
                 undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
                 redoStack = emptyList(),
-                toastMessage = "已分割，当前共 ${newSegments.size} 段"
+                toastMessage = toast
             )
         }
         scheduleDraftSave()
+        return if (useSnapped) alignedEditedMs else null
     }
 
     fun deleteSelectedSegment(): Pair<Int, Long>? {
@@ -1559,6 +1677,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     extraRotationDegrees = 0,
                     thumbnailsByUri = emptyMap(),
                     keyframesByUri = emptyMap(),
+                    smartKeyframesByUri = emptyMap(),
                     coverSourceUri = null,
                     coverKeyframeUs = null,
                     coverPreviewBitmap = null,
@@ -1588,6 +1707,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isPlaying = false,
                     thumbnailsByUri = it.thumbnailsByUri - cleanedUris,
                     keyframesByUri = it.keyframesByUri - cleanedUris,
+                    smartKeyframesByUri = it.smartKeyframesByUri - cleanedUris,
                     coverSourceUri = if (coverInvalidated) null else it.coverSourceUri,
                     coverKeyframeUs = if (coverInvalidated) null else it.coverKeyframeUs,
                     coverPreviewBitmap = if (coverInvalidated) null else it.coverPreviewBitmap,

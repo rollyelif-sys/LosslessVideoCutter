@@ -67,7 +67,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -91,6 +93,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.lossless.videocutter.engine.ExportQueueManager
 import com.lossless.videocutter.model.ExportAction
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.ui.components.CoverPreviewDialog
@@ -176,6 +179,7 @@ fun MainScreen(
     viewModel: MainViewModel = viewModel()
 ) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiScope = rememberCoroutineScope()
     val uiState by viewModel.uiState.collectAsState()
@@ -694,7 +698,11 @@ fun MainScreen(
                     !uiState.isLoadingVideo,
                 onSplit = {
                     runWithPlayer { it.pause() }
-                    viewModel.splitAtPlayhead()
+                    val snappedEditedMs = viewModel.splitAtPlayhead()
+                    if (snappedEditedMs != null) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        seekExoToEditedMs(snappedEditedMs)
+                    }
                 },
                 onDelete = {
                     runWithPlayer { it.pause() }
@@ -1040,6 +1048,16 @@ fun MainScreen(
                             uiState.computeLosslessSyncHint(curMs)
                         },
                         keyframesByUri = uiState.keyframesByUri,
+                        smartKeyframesByUri = remember(uiState.smartKeyframesByUri, uiState.smartKeyframeLevel) {
+                            uiState.smartKeyframesByUri.mapValues { (_, res) ->
+                                res.forLevel(uiState.smartKeyframeLevel)
+                            }
+                        },
+                        smartKeyframeLevel = uiState.smartKeyframeLevel,
+                        snapToKeyframeEnabled = uiState.snapToKeyframeEnabled,
+                        isCompatibleTranscodeMode = uiState.exportMode == ExportMode.COMPATIBLE_TRANSCODE,
+                        onCycleSmartKeyframeLevel = viewModel::cycleSmartKeyframeLevel,
+                        onToggleSnapToKeyframe = viewModel::toggleSnapToKeyframe,
                         dpPerSecond = uiState.dpPerSecond,
                         onDpPerSecondChange = viewModel::setDpPerSecond,
                         onSelectSegment = { segId ->

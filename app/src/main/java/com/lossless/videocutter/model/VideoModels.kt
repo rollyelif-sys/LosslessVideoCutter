@@ -137,7 +137,25 @@ data class VideoIncompatibilityReport(
 )
 
 /**
- * 支持多视频来源的剪辑片段模型（时间单位统一使用微秒 Us，并提供毫秒便捷属性）。
+ * 智能筛帧档位：
+ * - [BALANCED]：默认均衡，保留 Top ~30% 转场与明显画面/声音变化关键帧；
+ * - [COMPACT]：精简模式，仅保留 Top ~15% 大转场与高能点；
+ * - [ALL]：关闭过滤，使用全部原始关键帧。
+ */
+enum class SmartKeyframeLevel(val label: String, val keepRatio: Float) {
+    BALANCED("均衡", 0.30f),
+    COMPACT("精简", 0.15f),
+    ALL("全部", 1.0f);
+
+    fun next(): SmartKeyframeLevel = when (this) {
+        BALANCED -> COMPACT
+        COMPACT -> ALL
+        ALL -> BALANCED
+    }
+}
+
+/**
+ * 支持多视频来源的剪辑片段模型（时间单位统一使用微秒 Us，并提供可选精确微秒切点与毫秒便捷属性）。
  */
 data class VideoSegment(
     val id: Long,
@@ -146,13 +164,18 @@ data class VideoSegment(
     val startUs: Long,
     val endUs: Long,
     val sourceDurationUs: Long,
-    val sourceSizeBytes: Long
+    val sourceSizeBytes: Long,
+    val exactStartUs: Long? = null,
+    val exactEndUs: Long? = null
 ) {
-    val startMs: Long get() = startUs / 1000L
-    val endMs: Long get() = endUs / 1000L
+    val resolvedStartUs: Long get() = exactStartUs ?: startUs
+    val resolvedEndUs: Long get() = exactEndUs ?: endUs
+
+    val startMs: Long get() = resolvedStartUs / 1000L
+    val endMs: Long get() = resolvedEndUs / 1000L
 
     val durationUs: Long
-        get() = (endUs - startUs).coerceAtLeast(0L)
+        get() = (resolvedEndUs - resolvedStartUs).coerceAtLeast(0L)
 
     val durationMs: Long
         get() = durationUs / 1000L

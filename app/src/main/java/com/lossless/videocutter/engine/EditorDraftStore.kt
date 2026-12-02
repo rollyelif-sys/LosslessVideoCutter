@@ -66,6 +66,8 @@ object EditorDraftStore {
                         put("endUs", seg.endUs)
                         put("sourceDurationUs", seg.sourceDurationUs)
                         put("sourceSizeBytes", seg.sourceSizeBytes)
+                        if (seg.exactStartUs != null) put("exactStartUs", seg.exactStartUs)
+                        if (seg.exactEndUs != null) put("exactEndUs", seg.exactEndUs)
                     }
                 )
             }
@@ -170,6 +172,12 @@ object EditorDraftStore {
                 val durUs = (info.durationMs * 1000L).coerceAtLeast(1L)
                 val startUs = obj.optLong("startUs", 0L).coerceIn(0L, durUs)
                 val endUs = obj.optLong("endUs", durUs).coerceIn(0L, durUs)
+                val exactStartUs = if (obj.has("exactStartUs")) {
+                    obj.optLong("exactStartUs", -1L).takeIf { it >= 0L }?.coerceIn(0L, durUs)
+                } else null
+                val exactEndUs = if (obj.has("exactEndUs")) {
+                    obj.optLong("exactEndUs", -1L).takeIf { it >= 0L }?.coerceIn(0L, durUs)
+                } else null
                 if (endUs - startUs < 50_000L) {
                     droppedCount++
                     continue
@@ -183,7 +191,9 @@ object EditorDraftStore {
                         startUs = startUs,
                         endUs = endUs,
                         sourceDurationUs = durUs,
-                        sourceSizeBytes = info.fileSizeBytes
+                        sourceSizeBytes = info.fileSizeBytes,
+                        exactStartUs = exactStartUs,
+                        exactEndUs = exactEndUs
                     )
                 )
             }

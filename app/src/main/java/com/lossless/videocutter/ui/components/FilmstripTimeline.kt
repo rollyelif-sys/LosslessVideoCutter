@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lossless.videocutter.engine.ThumbnailCacheManager
+import com.lossless.videocutter.model.SmartKeyframeLevel
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.ui.LosslessSyncHint
 import com.lossless.videocutter.util.CrashLogger
@@ -78,6 +79,8 @@ import kotlin.math.roundToLong
 
 private val PlayheadYellow = Color(0xFFFACC15)
 private val SyncMarkerCyan = Color(0xFF38BDF8)
+private val SmartKeyframeAmber = Color(0xFFF59E0B)
+private val NormalKeyframeMuted = Color(0xFF94A3B8)
 private const val THUMB_TARGET_WIDTH_PX = 280
 private const val THUMB_TARGET_HEIGHT_PX = 280
 private const val THUMB_TILE_ASPECT = 1.1f
@@ -107,6 +110,12 @@ fun FilmstripTimeline(
     editedPositionMsProvider: () -> Long,
     losslessSyncHintProvider: () -> LosslessSyncHint?,
     keyframesByUri: Map<Uri, LongArray> = emptyMap(),
+    smartKeyframesByUri: Map<Uri, LongArray> = emptyMap(),
+    smartKeyframeLevel: SmartKeyframeLevel = SmartKeyframeLevel.BALANCED,
+    snapToKeyframeEnabled: Boolean = true,
+    isCompatibleTranscodeMode: Boolean = false,
+    onCycleSmartKeyframeLevel: () -> Unit = {},
+    onToggleSnapToKeyframe: () -> Unit = {},
     dpPerSecond: Float,
     onDpPerSecondChange: (Float) -> Unit,
     onSelectSegment: (Long) -> Unit,
@@ -279,9 +288,14 @@ fun FilmstripTimeline(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // 顶部轻量条：左侧无损关键帧对齐提示（兼容合并模式自动隐藏），右侧「重置缩放」
+                // 顶部轻量单行条：左侧关键帧对齐提示，右侧「智能筛帧」「吸附关键帧」双胶囊开关 +「重置」
                 TimelineAlignmentHeaderBar(
                     syncHintProvider = losslessSyncHintProvider,
+                    smartKeyframeLevel = smartKeyframeLevel,
+                    snapToKeyframeEnabled = snapToKeyframeEnabled,
+                    isCompatibleTranscodeMode = isCompatibleTranscodeMode,
+                    onCycleSmartKeyframeLevel = onCycleSmartKeyframeLevel,
+                    onToggleSnapToKeyframe = onToggleSnapToKeyframe,
                     onResetZoom = {
                         onDpPerSecondChange(minDpPerSecond)
                     }
@@ -411,6 +425,11 @@ fun FilmstripTimeline(
                                     lastModified = lastMod,
                                     quantStepMs = quantStepMs,
                                     keyframes = keyframesByUri[segment.sourceUri],
+                                    smartKeyframes = if (smartKeyframeLevel != SmartKeyframeLevel.ALL) {
+                                        smartKeyframesByUri[segment.sourceUri]
+                                    } else {
+                                        null
+                                    },
                                     renderVersion = thumbRenderVersion,
                                     onClick = { onSelectSegment(segment.id) },
                                     modifier = Modifier
@@ -469,6 +488,11 @@ fun FilmstripTimeline(
 @Composable
 private fun TimelineAlignmentHeaderBar(
     syncHintProvider: () -> LosslessSyncHint?,
+    smartKeyframeLevel: SmartKeyframeLevel,
+    snapToKeyframeEnabled: Boolean,
+    isCompatibleTranscodeMode: Boolean,
+    onCycleSmartKeyframeLevel: () -> Unit,
+    onToggleSnapToKeyframe: () -> Unit,
     onResetZoom: () -> Unit
 ) {
     val hint = syncHintProvider()
@@ -477,15 +501,15 @@ private fun TimelineAlignmentHeaderBar(
             .fillMaxWidth()
             .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         if (hint != null) {
             val hintText = if (hint.isAligned) {
-                "✓ 已对齐关键帧（零偏移无损切点）"
+                "✓ 关键帧已对齐"
             } else {
                 val shiftSec = hint.shiftDeltaMs / 1000.0
                 val formattedShift = String.format(Locale.US, "-%.1fs", shiftSec)
-                "无损切点将前移对齐至 ${FormatUtils.formatTimePrecise(hint.actualSyncEditedMs)}（$formattedShift）"
+                "切点前移 $formattedShift"
             }
             val hintColor = if (hint.isAligned) Color(0xFF4ADE80) else SyncMarkerCyan
             Text(
@@ -499,7 +523,7 @@ private fun TimelineAlignmentHeaderBar(
             )
         } else {
             Text(
-                text = "双指捏合可无级缩放时间轴 · 双击刻度尺看全貌",
+                text = "双指缩放 · 双击重置",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -508,15 +532,58 @@ private fun TimelineAlignmentHeaderBar(
             )
         }
 
+        // 「智能筛帧」轻量胶囊（循环切换：均衡 / 精简 / 全部）
+        val isSmartActive = smartKeyframeLevel != SmartKeyframeLevel.ALL
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = if (isSmartActive) Color(0xFF451A03) else MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onCycleSmartKeyframeLevel)
+        ) {
+            Text(
+                text = "筛帧·${smartKeyframeLevel.label}",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (isSmartActive) SmartKeyframeAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+
+        // 「吸附关键帧」轻量胶囊（无损模式默认开启；兼容合并模式下自动置灰禁用）
+        val snapEffective = snapToKeyframeEnabled && !isCompatibleTranscodeMode
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = if (snapEffective) Color(0xFF0C4A6E) else MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(enabled = !isCompatibleTranscodeMode, onClick = onToggleSnapToKeyframe)
+        ) {
+            Text(
+                text = if (isCompatibleTranscodeMode) "吸附(关)" else if (snapToKeyframeEnabled) "吸附✓" else "吸附",
+                style = MaterialTheme.typography.labelSmall,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                color = when {
+                    isCompatibleTranscodeMode -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                    snapToKeyframeEnabled -> SyncMarkerCyan
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
+        }
+
         Text(
-            text = "重置缩放",
+            text = "重置",
             style = MaterialTheme.typography.labelSmall,
+            fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier
                 .clip(RoundedCornerShape(6.dp))
                 .clickable(onClick = onResetZoom)
-                .padding(horizontal = 6.dp, vertical = 2.dp)
+                .padding(horizontal = 4.dp, vertical = 2.dp)
         )
     }
 }
@@ -696,6 +763,7 @@ private fun ClipThumbnailBlock(
     lastModified: Long,
     quantStepMs: Long,
     keyframes: LongArray?,
+    smartKeyframes: LongArray?,
     renderVersion: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -779,12 +847,18 @@ private fun ClipThumbnailBlock(
                 }
             }
 
-            // 在片段顶部边缘绘制可见关键帧（I帧）青蓝色小刻度点，直观展示真实无损切点分布
+            // 双色关键帧可视化：开启智能筛帧时，普通关键帧为极淡灰点，重点/转场关键帧为醒目琥珀金点+竖线
             if (keyframes != null && keyframes.isNotEmpty() && segment.durationUs > 0L) {
-                val segStartUs = segment.startUs
-                val segEndUs = segment.endUs
+                val segStartUs = segment.resolvedStartUs
+                val segEndUs = segment.resolvedEndUs
                 val segDurUs = segment.durationUs.toFloat().coerceAtLeast(1f)
-                val dotRadius = 2.dp.toPx()
+                val hasSmartHighlight = smartKeyframes != null && smartKeyframes.isNotEmpty()
+                val baseDotRadius = if (hasSmartHighlight) 1.5.dp.toPx() else 2.dp.toPx()
+                val baseDotColor = if (hasSmartHighlight) {
+                    NormalKeyframeMuted.copy(alpha = 0.35f)
+                } else {
+                    SyncMarkerCyan.copy(alpha = 0.85f)
+                }
                 val dotY = 4.dp.toPx()
                 var lastDrawnX = -999f
                 val minGapPx = 6.dp.toPx()
@@ -795,11 +869,40 @@ private fun ClipThumbnailBlock(
                     val x = ((kfUs - segStartUs) / segDurUs) * size.width
                     if (x.isFinite() && x in 0f..size.width && x - lastDrawnX >= minGapPx) {
                         drawCircle(
-                            color = SyncMarkerCyan.copy(alpha = 0.85f),
-                            radius = dotRadius,
+                            color = baseDotColor,
+                            radius = baseDotRadius,
                             center = Offset(x, dotY)
                         )
                         lastDrawnX = x
+                    }
+                }
+
+                // 叠加绘制智能筛出的重点/转场关键帧（琥珀金色刻度点 + 顶边细竖线）
+                if (hasSmartHighlight && smartKeyframes != null) {
+                    val smartRadius = 2.6.dp.toPx()
+                    val tickBottomY = 12.dp.toPx().coerceAtMost(size.height * 0.35f)
+                    val tickStroke = 1.6.dp.toPx()
+                    var lastSmartX = -999f
+                    val minSmartGapPx = 7.dp.toPx()
+
+                    for (skfUs in smartKeyframes) {
+                        if (skfUs < segStartUs) continue
+                        if (skfUs > segEndUs) break
+                        val x = ((skfUs - segStartUs) / segDurUs) * size.width
+                        if (x.isFinite() && x in 0f..size.width && x - lastSmartX >= minSmartGapPx) {
+                            drawLine(
+                                color = SmartKeyframeAmber.copy(alpha = 0.92f),
+                                start = Offset(x, 0f),
+                                end = Offset(x, tickBottomY),
+                                strokeWidth = tickStroke
+                            )
+                            drawCircle(
+                                color = SmartKeyframeAmber,
+                                radius = smartRadius,
+                                center = Offset(x, dotY)
+                            )
+                            lastSmartX = x
+                        }
                     }
                 }
             }
