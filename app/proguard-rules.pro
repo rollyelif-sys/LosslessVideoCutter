@@ -1,3 +1,7 @@
+# Keep readable stack traces (class names, method names & line numbers) while preserving R8 shrinking
+-dontobfuscate
+-keepattributes SourceFile,LineNumberTable
+
 # Media3 (ExoPlayer / Transformer / Effect) R8 keep rules
 -dontwarn androidx.media3.**
 -keep class androidx.media3.effect.** { *; }

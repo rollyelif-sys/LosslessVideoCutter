@@ -276,6 +276,7 @@ fun MainScreen(
 
     // 独立本地拖动状态：拖动期间滑块与时间数字直接跟随手指，彻底与解码器解耦，避免回弹与全页重组
     var isScrubbing by remember { mutableStateOf(false) }
+    var isExoScrubbingModeOn by remember { mutableStateOf(false) }
     var scrubbingPositionMs by remember { mutableLongStateOf(0L) }
     var wasPlayingBeforeScrub by remember { mutableStateOf(false) }
     val scrubSeekFlow = remember { MutableStateFlow<Long?>(null) }
@@ -397,21 +398,22 @@ fun MainScreen(
     }
 
     val seekExoToEditedMs: (Long) -> Unit = { editedMs ->
-        if (!isPlayerReleased) {
-            val state = viewModel.uiState.value
-            state.mapEditedToSource(editedMs)?.let { m ->
-                runCatching {
-                    if (exoPlayer.mediaItemCount > m.segmentIndex && m.segmentIndex >= 0) {
-                        exoPlayer.seekTo(m.segmentIndex, m.offsetInSegmentMs.coerceAtLeast(0L))
-                    }
-                }.onFailure { CrashLogger.recordNonFatal("ExoSeek", it) }
+        val state = viewModel.uiState.value
+        state.mapEditedToSource(editedMs)?.let { m ->
+            val segDurMs = state.segments.getOrNull(m.segmentIndex)?.durationMs ?: Long.MAX_VALUE
+            // 避免 seek 到精确段尾 EOS 触发 Media3 1.8.0 Scrubbing/Transition 边界状态异常
+            val safeOffsetMs = m.offsetInSegmentMs.coerceIn(0L, (segDurMs - 20L).coerceAtLeast(0L))
+            runWithPlayer { player ->
+                if (m.segmentIndex in 0 until player.mediaItemCount) {
+                    player.seekTo(m.segmentIndex, safeOffsetMs)
+                }
             }
         }
     }
 
     val seekAndUpdateEditedPosition: (Long) -> Unit = { targetEditedMs ->
         val state = viewModel.uiState.value
-        val clamped = targetEditedMs.coerceIn(0L, state.editedDurationMs)
+        val clamped = targetEditedMs.coerceIn(0L, state.editedDurationMs.coerceAtLeast(0L))
         viewModel.updateEditedPosition(clamped, syncSelectedToPlayhead = true)
         seekExoToEditedMs(clamped)
     }
@@ -430,14 +432,23 @@ fun MainScreen(
 
     val startScrub: () -> Unit = {
         if (!isScrubbing && !isPlayerReleased) {
+            val state = viewModel.uiState.value
             wasPlayingBeforeScrub = runCatching { exoPlayer.isPlaying }.getOrDefault(false)
-            runCatching { exoPlayer.pause() }
-            scrubbingPositionMs = viewModel.uiState.value.editedPositionMs
+            runWithPlayer { it.pause() }
+            scrubbingPositionMs = state.editedPositionMs
             isScrubbing = true
             viewModel.setScrubbing(true)
-            runCatching { exoPlayer.setScrubbingModeEnabled(true) }
-                .onFailure { CrashLogger.recordNonFatal("ExoScrubEnable", it) }
-            runCatching { exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC) }
+            // Media3 1.8.0 在多段 MediaItem 播放列表开启 ScrubbingMode 跨段拖动时，
+            // 内部 SEEK_ADJUSTMENT 易触发 ExoPlayerImpl.evaluateMediaItemTransitionReason(2379) IllegalStateException；
+            // 因此仅在单段时启用原生 ScrubbingMode（且不同时覆写 SeekParameters），多段时改用 CLOSEST_SYNC + 节流，丝滑且零崩溃。
+            if (state.segments.size == 1) {
+                runWithPlayer {
+                    it.setScrubbingModeEnabled(true)
+                    isExoScrubbingModeOn = true
+                }
+            } else {
+                runWithPlayer { it.setSeekParameters(SeekParameters.CLOSEST_SYNC) }
+            }
         }
     }
 
@@ -452,10 +463,12 @@ fun MainScreen(
         val clamped = editedMs.coerceIn(0L, state.editedDurationMs.coerceAtLeast(0L))
         scrubSeekFlow.value = null
         scrubbingPositionMs = clamped
-        if (!isPlayerReleased) {
-            runCatching { exoPlayer.setScrubbingModeEnabled(false) }
-                .onFailure { CrashLogger.recordNonFatal("ExoScrubDisable", it) }
-            runCatching { exoPlayer.setSeekParameters(SeekParameters.EXACT) }
+        runWithPlayer { player ->
+            if (isExoScrubbingModeOn) {
+                player.setScrubbingModeEnabled(false)
+                isExoScrubbingModeOn = false
+            }
+            player.setSeekParameters(SeekParameters.EXACT)
         }
         viewModel.updateEditedPosition(clamped, syncSelectedToPlayhead = true)
         seekExoToEditedMs(clamped)
@@ -464,7 +477,7 @@ fun MainScreen(
         isScrubbing = false
         viewModel.setScrubbing(false)
         if (!isPlayerReleased && shouldResume && clamped < state.editedDurationMs - 50L) {
-            runCatching { exoPlayer.play() }
+            runWithPlayer { it.play() }
         }
     }
 
@@ -489,6 +502,11 @@ fun MainScreen(
                     )
                 }
             }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                CrashLogger.recordNonFatal("ExoPlayerError", error)
+                viewModel.updateIsPlaying(false)
+            }
         }
         exoPlayer.addListener(playerListener)
 
@@ -503,7 +521,10 @@ fun MainScreen(
                 viewModel.setScrubbing(false)
                 runWithPlayer {
                     it.pause()
-                    it.setScrubbingModeEnabled(false)
+                    if (isExoScrubbingModeOn) {
+                        it.setScrubbingModeEnabled(false)
+                        isExoScrubbingModeOn = false
+                    }
                     it.setSeekParameters(SeekParameters.EXACT)
                 }
             } else if (event == Lifecycle.Event.ON_STOP) {
@@ -515,6 +536,7 @@ fun MainScreen(
 
         onDispose {
             isPlayerReleased = true
+            isExoScrubbingModeOn = false
             playerRef.value = null
             lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
             runCatching { exoPlayer.removeListener(playerListener) }
@@ -531,27 +553,39 @@ fun MainScreen(
         val segments = uiState.segments
         if (segments.isEmpty()) {
             runWithPlayer {
+                if (isExoScrubbingModeOn) {
+                    it.setScrubbingModeEnabled(false)
+                    isExoScrubbingModeOn = false
+                }
                 it.stop()
                 it.clearMediaItems()
             }
         } else {
             val mediaItems = segments.map { seg ->
+                val safeStartUs = seg.startUs.coerceAtLeast(0L)
+                val safeEndUs = seg.endUs.coerceAtLeast(safeStartUs + 1_000L)
                 MediaItem.Builder()
                     .setMediaId(seg.id.toString())
                     .setUri(seg.sourceUri)
                     .setClippingConfiguration(
                         MediaItem.ClippingConfiguration.Builder()
-                            .setStartPositionUs(seg.startUs)
-                            .setEndPositionUs(seg.endUs)
+                            .setStartPositionUs(safeStartUs)
+                            .setEndPositionUs(safeEndUs)
                             .build()
                     )
                     .build()
             }
             val mapping = uiState.mapEditedToSource(uiState.editedPositionMs)
-            val startIndex = mapping?.segmentIndex ?: 0
-            val startOffsetMs = mapping?.offsetInSegmentMs ?: 0L
+            val startIndex = (mapping?.segmentIndex ?: 0).coerceIn(0, mediaItems.lastIndex)
+            val segDurMs = segments[startIndex].durationMs.coerceAtLeast(1L)
+            val startOffsetMs = (mapping?.offsetInSegmentMs ?: 0L).coerceIn(0L, (segDurMs - 20L).coerceAtLeast(0L))
             runWithPlayer { player ->
                 val wasPlaying = player.isPlaying
+                if (isExoScrubbingModeOn) {
+                    player.setScrubbingModeEnabled(false)
+                    isExoScrubbingModeOn = false
+                }
+                player.setSeekParameters(SeekParameters.EXACT)
                 player.setMediaItems(mediaItems, startIndex, startOffsetMs)
                 player.prepare()
                 player.playWhenReady = wasPlaying
@@ -705,7 +739,10 @@ fun MainScreen(
                 if (player.isPlaying) {
                     player.pause()
                 } else {
-                    player.setScrubbingModeEnabled(false)
+                    if (isExoScrubbingModeOn) {
+                        player.setScrubbingModeEnabled(false)
+                        isExoScrubbingModeOn = false
+                    }
                     player.setSeekParameters(SeekParameters.EXACT)
                     val curPos = viewModel.uiState.value.editedPositionMs
                     val startPos = if (curPos >= uiState.editedDurationMs - 50L) 0L else curPos
@@ -912,7 +949,10 @@ fun MainScreen(
                             onClick = {
                                 runWithPlayer {
                                     it.pause()
-                                    it.setScrubbingModeEnabled(false)
+                                    if (isExoScrubbingModeOn) {
+                                        it.setScrubbingModeEnabled(false)
+                                        isExoScrubbingModeOn = false
+                                    }
                                     it.setSeekParameters(SeekParameters.EXACT)
                                 }
                                 val currentMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
@@ -938,7 +978,10 @@ fun MainScreen(
                             onClick = {
                                 runWithPlayer {
                                     it.pause()
-                                    it.setScrubbingModeEnabled(false)
+                                    if (isExoScrubbingModeOn) {
+                                        it.setScrubbingModeEnabled(false)
+                                        isExoScrubbingModeOn = false
+                                    }
                                     it.setSeekParameters(SeekParameters.EXACT)
                                 }
                                 val currentMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
@@ -964,7 +1007,10 @@ fun MainScreen(
                             val nudgeBy: (Long) -> Unit = { deltaMs ->
                                 runWithPlayer {
                                     it.pause()
-                                    it.setScrubbingModeEnabled(false)
+                                    if (isExoScrubbingModeOn) {
+                                        it.setScrubbingModeEnabled(false)
+                                        isExoScrubbingModeOn = false
+                                    }
                                     it.setSeekParameters(SeekParameters.EXACT)
                                 }
                                 seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs + deltaMs)
@@ -999,7 +1045,10 @@ fun MainScreen(
                         onSelectSegment = { segId ->
                             runWithPlayer {
                                 it.pause()
-                                it.setScrubbingModeEnabled(false)
+                                if (isExoScrubbingModeOn) {
+                                    it.setScrubbingModeEnabled(false)
+                                    isExoScrubbingModeOn = false
+                                }
                                 it.setSeekParameters(SeekParameters.EXACT)
                             }
                             viewModel.selectSegment(segId)?.let { (idx, offsetMs) ->
