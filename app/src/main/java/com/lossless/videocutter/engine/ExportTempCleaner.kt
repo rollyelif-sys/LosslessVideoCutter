@@ -1,7 +1,10 @@
 package com.lossless.videocutter.engine
 
 import android.content.Context
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -14,6 +17,7 @@ object ExportTempCleaner {
 
     private const val EXPORT_TEMP_DIR_NAME = "export_temp"
     const val TOAST_THRESHOLD_BYTES = 10L * 1024L * 1024L // 10 MB
+    private val backgroundCleanScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun getExportTempDir(context: Context): File {
         return File(context.cacheDir, EXPORT_TEMP_DIR_NAME).apply {
@@ -139,5 +143,20 @@ object ExportTempCleaner {
             EditorDraftStore.clearDraftSync(appCtx)
         }
         reclaimed
+    }
+
+    /**
+     * 在应用级独立 IO 协程中执行退出/切后台自动清痕，避免随 ViewModel 销毁被中途取消。
+     * 清理缩略图缓存、非活跃导出临时文件及已完成历史任务记录，绝不触碰已导出成品或活跃任务。
+     */
+    fun launchAutoCleanInBackground(context: Context) {
+        val appCtx = context.applicationContext
+        backgroundCleanScope.launch {
+            val activeIds = ExportQueueManager.getActiveTaskIds()
+            if (activeIds.isNotEmpty()) return@launch
+            runCatching { ThumbnailCacheManager.clearMemoryAndDiskCache(appCtx) }
+            runCatching { cleanOrphanTempFiles(appCtx, activeIds) }
+            runCatching { ExportQueueManager.clearFinishedTasks() }
+        }
     }
 }

@@ -8,8 +8,10 @@ import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
+import android.provider.DocumentsContract
 import com.lossless.videocutter.model.StoragePrecheckResult
-import kotlin.math.min
+import com.lossless.videocutter.util.AppPreferences
+import java.io.File
 
 /**
  * 设备健康监控：
@@ -54,13 +56,11 @@ object DeviceHealthMonitor {
                 ?: Environment.getExternalStorageDirectory()
             queryUsableBytes(extDir.absolutePath)
         }.getOrDefault(cacheUsable)
+        val safTargetUsable = queryCustomSafTargetUsableBytes(context)
 
-        // 多数安卓机 /data 与外部存储共用同一分区，取两者较小值作为保守可用空间
-        val conservativeAvailable = if (cacheUsable > 0L && externalUsable > 0L) {
-            min(cacheUsable, externalUsable)
-        } else {
-            maxOf(cacheUsable, externalUsable, 0L)
-        }
+        // 综合内部缓存与目标输出存储卷（含自定义 SAF 目录所在卷），取最小可用空间作为保守值
+        val candidates = listOf(cacheUsable, externalUsable, safTargetUsable).filter { it > 0L }
+        val conservativeAvailable = candidates.minOrNull() ?: 0L
 
         val fullBufferRequired = (totalEstimated * 2.2).toLong() + SAFETY_HEADROOM_BYTES
         val directFallbackRequired = (totalEstimated * 1.2).toLong() + SAFETY_HEADROOM_BYTES
@@ -122,6 +122,28 @@ object DeviceHealthMonitor {
                 ?: Int.MIN_VALUE
             if (tenths != Int.MIN_VALUE && tenths > 0) tenths / 10f else null
         }.getOrNull()
+    }
+
+    private fun queryCustomSafTargetUsableBytes(context: Context): Long {
+        val treeUri = AppPreferences.getCustomExportTreeUri(context) ?: return 0L
+        return runCatching {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri) ?: return 0L
+            val parts = docId.split(':', limit = 2)
+            if (parts.isEmpty()) return 0L
+            val volume = parts[0]
+            if (volume.equals("primary", ignoreCase = true)) {
+                queryUsableBytes(Environment.getExternalStorageDirectory().absolutePath)
+            } else if (volume.isNotBlank()) {
+                val mountDir = File("/storage/$volume")
+                if (mountDir.exists() && mountDir.isDirectory) {
+                    queryUsableBytes(mountDir.absolutePath)
+                } else {
+                    0L
+                }
+            } else {
+                0L
+            }
+        }.getOrDefault(0L)
     }
 
     private fun queryUsableBytes(path: String): Long {

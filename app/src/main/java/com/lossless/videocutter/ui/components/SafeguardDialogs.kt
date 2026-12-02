@@ -12,7 +12,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -30,14 +32,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.lossless.videocutter.engine.ValidatedEditorDraft
 import com.lossless.videocutter.model.SpecAnalysisResult
 import com.lossless.videocutter.model.SpecGroupItem
 import com.lossless.videocutter.model.StoragePrecheckResult
 import com.lossless.videocutter.util.AppPreferences
+import com.lossless.videocutter.util.CrashLogger
 import com.lossless.videocutter.util.FormatUtils
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -335,7 +340,7 @@ fun LegacyDeleteSourceConfirmDialog(
         },
         text = {
             Text(
-                text = "当前系统版本不支持原生回收站，确认后将直接删除这 $fileCount 个源视频原片（已导出的成品视频会保留在相册「Movies/无损剪辑」中）。",
+                text = "当前系统版本不支持原生回收站，确认后将直接删除这 $fileCount 个源视频原片（已导出的成品视频已独立保存在您设定的导出目录中，不受影响）。",
                 style = MaterialTheme.typography.bodyMedium
             )
         },
@@ -371,12 +376,15 @@ fun SettingsBottomSheet(
     privateCacheSizeBytes: Long,
     isCleaningCache: Boolean,
     autoCleanOnExit: Boolean,
+    autoCleanSourceAfterExport: Boolean,
     hdrToSdrEnabled: Boolean,
     onPickCustomExportFolder: () -> Unit,
     onResetDefaultExportFolder: () -> Unit,
     onCleanCachesAndRecords: () -> Unit,
     onToggleAutoCleanOnExit: (Boolean) -> Unit,
+    onToggleAutoCleanSourceAfterExport: (Boolean) -> Unit,
     onToggleHdrToSdr: (Boolean) -> Unit,
+    onViewLastCrashLog: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -390,6 +398,7 @@ fun SettingsBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 18.dp),
@@ -555,6 +564,34 @@ fun SettingsBottomSheet(
                                 .padding(end = 10.dp)
                         ) {
                             Text(
+                                text = "导出完成后自动清理源视频",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "新视频导出校验无误后，自动唤起系统确认将源视频移入回收站（30天内可恢复）",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = autoCleanSourceAfterExport,
+                            onCheckedChange = onToggleAutoCleanSourceAfterExport
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        ) {
+                            Text(
                                 text = "退出时自动清理缩略图与任务记录",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
@@ -573,6 +610,94 @@ fun SettingsBottomSheet(
                     }
                 }
             }
+
+            // 3. 诊断与崩溃日志排查入口
+            OutlinedButton(
+                onClick = onViewLastCrashLog,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "查看最近崩溃日志",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
     }
+}
+
+/**
+ * 崩溃日志展示与复制弹窗（下次启动自动检测未读崩溃或设置页手动查看）：
+ * 仅展示前几十行关键堆栈，支持一键复制完整堆栈或清除日志，防超长文本卡顿。
+ */
+@Composable
+fun CrashReportDialog(
+    title: String,
+    fullLog: String,
+    onCopyFullLog: () -> Unit,
+    onClearLog: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val previewText = CrashLogger.extractPreviewLines(fullLog, maxLines = 36)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(18.dp),
+        title = {
+            Text(
+                text = title,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.error
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "以下为关键诊断信息与崩溃堆栈预览，请点击「一键复制完整日志」发送给开发者定位修复：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFF0B1120),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 300.dp)
+                ) {
+                    Text(
+                        text = previewText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = Color(0xFFE2E8F0),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onCopyFullLog,
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("一键复制完整日志", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onClearLog) {
+                    Text("清除日志", color = MaterialTheme.colorScheme.error)
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
+                }
+            }
+        }
+    )
 }

@@ -14,7 +14,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import com.lossless.videocutter.util.CrashLogger
 import java.io.File
 import java.io.FileOutputStream
 import java.security.MessageDigest
@@ -38,6 +41,7 @@ object ThumbnailCacheManager {
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val decodeDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val decodeSemaphore = Semaphore(permits = 1)
 
     private val writeCounter = AtomicInteger(0)
     private val lastModifiedMemo = ConcurrentHashMap<Uri, Long>()
@@ -83,7 +87,7 @@ object ThumbnailCacheManager {
      */
     fun getFromMemory(cacheKey: String): Bitmap? {
         val bmp = memoryCache.get(cacheKey)
-        return if (bmp != null && !bmp.isRecycled) bmp else null
+        return if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) bmp else null
     }
 
     /**
@@ -139,31 +143,40 @@ object ThumbnailCacheManager {
             return diskHit
         }
 
-        // 进入单线程抽帧解码通道，拖动预览期间自动挂起让出硬件解码器
-        return withContext(decodeDispatcher) {
-            currentCoroutineContext().ensureActive()
-            if (isScrubbingFlow.value) {
-                isScrubbingFlow.first { !it }
+        val safeTargetW = targetWidth.coerceIn(64, 180)
+        val safeTargetH = targetHeight.coerceIn(36, 108)
+
+        // 进入单线程 + Semaphore(1) 抽帧解码通道，拖动预览期间自动挂起让出硬件解码器
+        return decodeSemaphore.withPermit {
+            withContext(decodeDispatcher) {
+                currentCoroutineContext().ensureActive()
+                if (isScrubbingFlow.value) {
+                    isScrubbingFlow.first { !it }
+                }
+                currentCoroutineContext().ensureActive()
+
+                // 等待期间可能已被相邻请求解码进缓存，二次检查
+                getFromMemory(cacheKey)?.let { return@withContext it }
+
+                val decoded = decodeFrameWithRetriever(
+                    context = appCtx,
+                    uri = sourceUri,
+                    timeMs = quantizedTimeMs,
+                    targetWidth = safeTargetW,
+                    targetHeight = safeTargetH
+                ) ?: return@withContext null
+
+                if (!decoded.isRecycled && decoded.width > 0 && decoded.height > 0) {
+                    memoryCache.put(cacheKey, decoded)
+                    runCatching { writeToDisk(appCtx, cacheKey, decoded) }
+                    if (writeCounter.incrementAndGet() % 20 == 0) {
+                        runCatching { trimDiskCacheIfNeeded(appCtx) }
+                    }
+                    decoded
+                } else {
+                    null
+                }
             }
-            currentCoroutineContext().ensureActive()
-
-            // 等待期间可能已被相邻请求解码进缓存，二次检查
-            getFromMemory(cacheKey)?.let { return@withContext it }
-
-            val decoded = decodeFrameWithRetriever(
-                context = appCtx,
-                uri = sourceUri,
-                timeMs = quantizedTimeMs,
-                targetWidth = targetWidth,
-                targetHeight = targetHeight
-            ) ?: return@withContext null
-
-            memoryCache.put(cacheKey, decoded)
-            runCatching { writeToDisk(appCtx, cacheKey, decoded) }
-            if (writeCounter.incrementAndGet() % 20 == 0) {
-                runCatching { trimDiskCacheIfNeeded(appCtx) }
-            }
-            decoded
         }
     }
 
@@ -200,7 +213,7 @@ object ThumbnailCacheManager {
                 val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 if (frame != null) {
                     val scaled = Bitmap.createScaledBitmap(frame, targetWidth, targetHeight, true)
-                    if (scaled !== frame) frame.recycle()
+                    if (scaled !== frame) runCatching { frame.recycle() }
                     scaled
                 } else {
                     null
@@ -208,12 +221,13 @@ object ThumbnailCacheManager {
             }
 
             if (raw != null &&
+                !raw.isRecycled &&
                 raw.config != Bitmap.Config.RGB_565 &&
                 raw.config != Bitmap.Config.HARDWARE
             ) {
-                val compact = raw.copy(Bitmap.Config.RGB_565, false)
+                val compact = runCatching { raw.copy(Bitmap.Config.RGB_565, false) }.getOrNull()
                 if (compact != null) {
-                    raw.recycle()
+                    runCatching { raw.recycle() }
                     compact
                 } else {
                     raw
@@ -221,7 +235,8 @@ object ThumbnailCacheManager {
             } else {
                 raw
             }
-        } catch (_: Exception) {
+        } catch (t: Throwable) {
+            CrashLogger.recordNonFatal("ThumbnailDecode", t)
             runCatching { reusableRetriever?.release() }
             reusableRetriever = null
             reusableRetrieverUri = null

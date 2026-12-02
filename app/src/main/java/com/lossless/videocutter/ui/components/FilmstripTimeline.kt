@@ -63,6 +63,7 @@ import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.ui.LosslessSyncHint
 import com.lossless.videocutter.util.FormatUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -79,6 +80,8 @@ private val SyncMarkerCyan = Color(0xFF38BDF8)
 private const val THUMB_TARGET_WIDTH_PX = 160
 private const val THUMB_TARGET_HEIGHT_PX = 90
 private const val MAX_DP_PER_SECOND = 115f
+// 限制时间轴轨道总宽度上限，防止长视频放大时撑爆 Compose Constraints / HWUI 纹理导致闪退
+private const val MAX_SAFE_TRACK_WIDTH_DP = 14_000f
 
 private data class VisibleThumbSlot(
     val sourceUri: Uri,
@@ -135,24 +138,28 @@ fun FilmstripTimeline(
         lastModifiedByUri = resolved
     }
 
-    val pxPerSecond = with(density) { dpPerSecond.dp.toPx() }.coerceAtLeast(1f)
-    val totalDurationSec = (editedDurationMs / 1000f).coerceAtLeast(1f)
+    val safeEditedDurationMs = editedDurationMs.coerceAtLeast(0L)
+    val totalDurationSec = (safeEditedDurationMs / 1000f).coerceAtLeast(1f)
+    val safeMaxDpPerSecond = (MAX_SAFE_TRACK_WIDTH_DP / totalDurationSec).coerceIn(1.5f, MAX_DP_PER_SECOND)
+    val safeDpPerSecond = dpPerSecond.takeIf { it.isFinite() }?.coerceIn(1.5f, safeMaxDpPerSecond) ?: 24f.coerceAtMost(safeMaxDpPerSecond)
+    val pxPerSecond = with(density) { safeDpPerSecond.dp.toPx() }.takeIf { it.isFinite() }?.coerceAtLeast(1f) ?: 1f
 
     // 当双指缩放触发锚点滚动修正时，等待新布局 maxValue 就绪后立刻对齐，并同步更新中心游标时间，避免松手回跳
-    LaunchedEffect(dpPerSecond, scrollState.maxValue, pendingAnchorScrollX) {
+    LaunchedEffect(safeDpPerSecond, scrollState.maxValue, pendingAnchorScrollX) {
         val target = pendingAnchorScrollX
         if (target != null) {
-            val clampedScrollX = target.coerceIn(0, scrollState.maxValue)
+            val maxScroll = scrollState.maxValue.coerceAtLeast(0)
+            val clampedScrollX = target.coerceIn(0, maxScroll)
             scrollState.scrollTo(clampedScrollX)
             val newCenterMs = ((clampedScrollX / pxPerSecond) * 1000f).toLong()
-                .coerceIn(0L, editedDurationMs)
+                .coerceIn(0L, safeEditedDurationMs)
             onScrubPosition(newCenterMs)
             pendingAnchorScrollX = null
         }
     }
 
     // 监听用户单指手动滑动时间轴（双指缩放期间屏蔽单指拖动）
-    LaunchedEffect(scrollState, pxPerSecond, editedDurationMs) {
+    LaunchedEffect(scrollState, pxPerSecond, safeEditedDurationMs) {
         snapshotFlow { Triple(scrollState.isScrollInProgress, scrollState.value, isPinchZooming) }
             .distinctUntilChanged()
             .collect { (scrolling, scrollX, pinching) ->
@@ -163,7 +170,7 @@ fun FilmstripTimeline(
                     return@collect
                 }
                 val computedMs = ((scrollX / pxPerSecond) * 1000f).toLong()
-                    .coerceIn(0L, editedDurationMs)
+                    .coerceIn(0L, safeEditedDurationMs)
                 if (scrolling) {
                     if (!wasUserScrolling) {
                         wasUserScrolling = true
@@ -178,15 +185,16 @@ fun FilmstripTimeline(
     }
 
     // 播放中、拖动主进度条或外部微调时同步滚动位置
-    LaunchedEffect(scrollState, pxPerSecond, editedDurationMs) {
+    LaunchedEffect(scrollState, pxPerSecond, safeEditedDurationMs) {
         snapshotFlow {
             Triple(editedPositionMsProvider(), scrollState.maxValue, isExternalScrubbing)
         }
             .distinctUntilChanged()
             .collect { (posMs, maxVal, _) ->
                 if (!scrollState.isScrollInProgress && !wasUserScrolling && !isPinchZooming && pendingAnchorScrollX == null) {
-                    val targetScrollX = ((posMs / 1000f) * pxPerSecond).roundToInt()
-                        .coerceIn(0, maxVal)
+                    val safeMax = maxVal.coerceAtLeast(0)
+                    val targetScrollX = ((posMs.coerceAtLeast(0L) / 1000f) * pxPerSecond).roundToInt()
+                        .coerceIn(0, safeMax)
                     if (abs(scrollState.value - targetScrollX) > 1) {
                         scrollState.scrollTo(targetScrollX)
                     }
@@ -205,15 +213,17 @@ fun FilmstripTimeline(
             val halfViewportPx = viewportWidthPx / 2f
 
             // 最小缩放：完整展示整条时间轴（左右留余量）
-            val minDpPerSecond = remember(viewportWidthDp, totalDurationSec) {
-                ((viewportWidthDp * 0.85f) / totalDurationSec).coerceIn(1.5f, 24f)
+            val minDpPerSecond = remember(viewportWidthDp, totalDurationSec, safeMaxDpPerSecond) {
+                val rawMin = ((viewportWidthDp * 0.85f) / totalDurationSec).coerceIn(1.5f, 24f)
+                rawMin.coerceAtMost(safeMaxDpPerSecond)
             }
 
-            // 视口虚拟化懒加载：仅解码可见屏幕 + 左右各 1 屏缓冲内缺失的缩略图槽位，快速缩放或滑出自动取消过时协程
-            LaunchedEffect(segments, dpPerSecond, viewportWidthPx, lastModifiedByUri) {
+            // 视口虚拟化懒加载：导入后延迟 350ms 让 ExoPlayer 优先完成首帧渲染，避免抢占硬件解码器
+            LaunchedEffect(segments, safeDpPerSecond, viewportWidthPx, lastModifiedByUri) {
                 if (segments.isEmpty()) return@LaunchedEffect
+                delay(350L)
                 val tileWidthPx = with(density) { (60.dp.toPx() * 16f / 9f).coerceAtLeast(36f) }
-                val quantStepMs = quantizeStepMsForZoom(dpPerSecond)
+                val quantStepMs = quantizeStepMsForZoom(safeDpPerSecond)
 
                 snapshotFlow { scrollState.value }
                     .distinctUntilChanged { old, new -> abs(old - new) < (tileWidthPx * 0.5f).toInt() }
@@ -225,7 +235,7 @@ fun FilmstripTimeline(
 
                         val neededSlots = collectVisibleThumbSlots(
                             segments = segments,
-                            dpPerSecond = dpPerSecond,
+                            dpPerSecond = safeDpPerSecond,
                             pxPerSecond = pxPerSecond,
                             tileWidthPx = tileWidthPx,
                             quantStepMs = quantStepMs,
@@ -272,7 +282,10 @@ fun FilmstripTimeline(
                     }
                 )
 
-                val totalTrackWidthDp = ((editedDurationMs / 1000f) * dpPerSecond).coerceAtLeast(24f).dp
+                val totalTrackWidthDp = ((safeEditedDurationMs / 1000f) * safeDpPerSecond)
+                    .takeIf { it.isFinite() }
+                    ?.coerceIn(24f, MAX_SAFE_TRACK_WIDTH_DP)
+                    ?.dp ?: 24.dp
 
                 Box(
                     modifier = Modifier
@@ -281,7 +294,7 @@ fun FilmstripTimeline(
                         .clip(RoundedCornerShape(14.dp))
                         .background(Color(0xFF0A0D14))
                         // 多指双指捏合缩放手势（Initial 阶段拦截两指事件，彻底隔离单指滚动与切段误触）
-                        .pointerInput(editedDurationMs, viewportWidthPx, minDpPerSecond) {
+                        .pointerInput(safeEditedDurationMs, viewportWidthPx, minDpPerSecond, safeMaxDpPerSecond) {
                             awaitEachGesture {
                                 var localPinching = false
                                 while (true) {
@@ -294,11 +307,13 @@ fun FilmstripTimeline(
                                         }
                                         val zoom = event.calculateZoom()
                                         if (zoom != 1f && zoom.isFinite()) {
-                                            val oldDp = latestDpPerSecond
-                                            val newDp = (oldDp * zoom).coerceIn(minDpPerSecond, MAX_DP_PER_SECOND)
+                                            val oldDp = latestDpPerSecond.takeIf { it.isFinite() }
+                                                ?.coerceIn(minDpPerSecond, safeMaxDpPerSecond)
+                                                ?: minDpPerSecond
+                                            val newDp = (oldDp * zoom).coerceIn(minDpPerSecond, safeMaxDpPerSecond)
                                             if (abs(newDp - oldDp) > 0.05f) {
                                                 val centroid = event.calculateCentroid(useCurrent = true)
-                                                val anchorX = if (centroid != Offset.Unspecified) {
+                                                val anchorX = if (centroid != Offset.Unspecified && centroid.x.isFinite()) {
                                                     centroid.x
                                                 } else {
                                                     halfViewportPx
@@ -306,11 +321,11 @@ fun FilmstripTimeline(
                                                 val oldPxPerSec = with(density) { oldDp.dp.toPx() }.coerceAtLeast(1f)
                                                 val newPxPerSec = with(density) { newDp.dp.toPx() }.coerceAtLeast(1f)
                                                 val anchorTimeSec = (scrollState.value + anchorX - halfViewportPx) / oldPxPerSec
-                                                val newScrollX = (anchorTimeSec * newPxPerSec - (anchorX - halfViewportPx))
-                                                    .roundToInt()
-                                                    .coerceAtLeast(0)
-                                                pendingAnchorScrollX = newScrollX
-                                                latestOnDpPerSecondChange(newDp)
+                                                val rawScrollX = anchorTimeSec * newPxPerSec - (anchorX - halfViewportPx)
+                                                if (rawScrollX.isFinite()) {
+                                                    pendingAnchorScrollX = rawScrollX.roundToInt().coerceAtLeast(0)
+                                                    latestOnDpPerSecondChange(newDp)
+                                                }
                                             }
                                         }
                                         event.changes.forEach { it.consume() }
@@ -318,9 +333,11 @@ fun FilmstripTimeline(
                                         if (localPinching) {
                                             localPinching = false
                                             isPinchZooming = false
-                                            val finalPxPerSec = with(density) { latestDpPerSecond.dp.toPx() }.coerceAtLeast(1f)
+                                            val finalPxPerSec = with(density) {
+                                                latestDpPerSecond.coerceIn(minDpPerSecond, safeMaxDpPerSecond).dp.toPx()
+                                            }.coerceAtLeast(1f)
                                             val finalMs = ((scrollState.value / finalPxPerSec) * 1000f).toLong()
-                                                .coerceIn(0L, editedDurationMs)
+                                                .coerceIn(0L, safeEditedDurationMs)
                                             onScrubFinished(finalMs)
                                         }
                                         break
@@ -355,8 +372,8 @@ fun FilmstripTimeline(
                         ) {
                             Spacer(modifier = Modifier.width(halfViewportWidth))
                             TimeRulerStrip(
-                                editedDurationMs = editedDurationMs,
-                                dpPerSecond = dpPerSecond,
+                                editedDurationMs = safeEditedDurationMs,
+                                dpPerSecond = safeDpPerSecond,
                                 modifier = Modifier
                                     .width(totalTrackWidthDp)
                                     .fillMaxHeight()
@@ -373,11 +390,13 @@ fun FilmstripTimeline(
                         ) {
                             Spacer(modifier = Modifier.width(halfViewportWidth))
 
-                            val quantStepMs = quantizeStepMsForZoom(dpPerSecond)
+                            val quantStepMs = quantizeStepMsForZoom(safeDpPerSecond)
 
                             segments.forEachIndexed { index, segment ->
-                                val segWidthDp = ((segment.durationMs / 1000f) * dpPerSecond)
-                                    .coerceAtLeast(20f).dp
+                                val segWidthDp = ((segment.durationMs.coerceAtLeast(1L) / 1000f) * safeDpPerSecond)
+                                    .takeIf { it.isFinite() }
+                                    ?.coerceIn(20f, MAX_SAFE_TRACK_WIDTH_DP)
+                                    ?.dp ?: 20.dp
                                 val isSelected = segment.id == selectedSegmentId
                                 val lastMod = lastModifiedByUri[segment.sourceUri] ?: 0L
 
@@ -631,7 +650,11 @@ private fun TimeRulerStrip(
     }
 
     Canvas(modifier = modifier) {
+        if (!size.width.isFinite() || !size.height.isFinite() || size.width <= 1f || size.height <= 1f) {
+            return@Canvas
+        }
         val pxPerSec = dpPerSecond.dp.toPx()
+        if (!pxPerSec.isFinite() || pxPerSec <= 0f) return@Canvas
         val tickColor = Color(0xFF64748B)
         textPaint.textSize = 10.sp.toPx()
         val textBaselineY = 11.dp.toPx()
@@ -690,14 +713,20 @@ private fun ClipThumbnailBlock(
             @Suppress("UNUSED_VARIABLE")
             val versionTick = renderVersion
 
+            if (!size.width.isFinite() || !size.height.isFinite() || size.width <= 1f || size.height <= 1f) {
+                return@Canvas
+            }
+            val drawHeightInt = size.height.roundToInt().coerceAtLeast(1)
+            val canvasWidthInt = size.width.roundToInt().coerceAtLeast(1)
+
             val tileWidthPx = (size.height * 16f / 9f).coerceAtLeast(36f)
-            val tileCount = ceil(size.width / tileWidthPx).toInt().coerceAtLeast(1)
+            val tileCount = ceil(size.width / tileWidthPx).toInt().coerceIn(1, 2000)
             val segDur = segment.durationMs.coerceAtLeast(1L)
             val maxSourceMs = (segment.sourceDurationUs / 1000L - 1L).coerceAtLeast(0L)
 
             for (i in 0 until tileCount) {
-                val leftPx = (i * tileWidthPx).roundToInt()
-                val rightPx = (((i + 1) * tileWidthPx).roundToInt()).coerceAtMost(size.width.roundToInt())
+                val leftPx = (i * tileWidthPx).roundToInt().coerceIn(0, canvasWidthInt - 1)
+                val rightPx = (((i + 1) * tileWidthPx).roundToInt()).coerceIn(leftPx + 1, canvasWidthInt)
                 val drawW = (rightPx - leftPx).coerceAtLeast(1)
                 val ratio = (i + 0.5f) / tileCount.toFloat()
                 val rawSourceMs = segment.startMs + (segDur * ratio).toLong()
@@ -711,12 +740,14 @@ private fun ClipThumbnailBlock(
                     targetHeight = THUMB_TARGET_HEIGHT_PX
                 )
                 val bmp = ThumbnailCacheManager.getFromMemory(cacheKey)
-                if (bmp != null) {
-                    drawImage(
-                        image = bmp.asImageBitmap(),
-                        dstOffset = IntOffset(leftPx, 0),
-                        dstSize = IntSize(drawW, size.height.roundToInt())
-                    )
+                if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+                    runCatching {
+                        drawImage(
+                            image = bmp.asImageBitmap(),
+                            dstOffset = IntOffset(leftPx, 0),
+                            dstSize = IntSize(drawW, drawHeightInt)
+                        )
+                    }
                 }
             }
 
@@ -724,7 +755,7 @@ private fun ClipThumbnailBlock(
             if (keyframes != null && keyframes.isNotEmpty() && segment.durationUs > 0L) {
                 val segStartUs = segment.startUs
                 val segEndUs = segment.endUs
-                val segDurUs = segment.durationUs.toFloat()
+                val segDurUs = segment.durationUs.toFloat().coerceAtLeast(1f)
                 val dotRadius = 2.dp.toPx()
                 val dotY = 4.dp.toPx()
                 var lastDrawnX = -999f
@@ -734,7 +765,7 @@ private fun ClipThumbnailBlock(
                     if (kfUs < segStartUs) continue
                     if (kfUs > segEndUs) break
                     val x = ((kfUs - segStartUs) / segDurUs) * size.width
-                    if (x - lastDrawnX >= minGapPx) {
+                    if (x.isFinite() && x in 0f..size.width && x - lastDrawnX >= minGapPx) {
                         drawCircle(
                             color = SyncMarkerCyan.copy(alpha = 0.85f),
                             radius = dotRadius,

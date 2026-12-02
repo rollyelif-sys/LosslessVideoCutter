@@ -10,8 +10,10 @@ import com.lossless.videocutter.model.QueueThermalState
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.service.ExportForegroundService
+import com.lossless.videocutter.util.CrashLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -36,7 +38,10 @@ object ExportQueueManager {
     private const val THERMAL_POLL_INTERVAL_MS = 15_000L
     private const val THERMAL_MAX_COOLDOWN_SEC = 60
 
-    private val queueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val queueExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        CrashLogger.recordNonFatal("ExportQueueScope", throwable)
+    }
+    private val queueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + queueExceptionHandler)
     private val queueLock = Any()
 
     private val _tasks = MutableStateFlow<List<ExportTask>>(emptyList())
@@ -162,6 +167,19 @@ object ExportQueueManager {
     }
 
     /**
+     * 获取当前所有仍在 QUEUED / RUNNING 的任务所引用的源 Uri 集合（跨任务防误删保护）。
+     */
+    fun getAllActiveProtectedSourceUris(): Set<Uri> {
+        return _tasks.value
+            .asSequence()
+            .filter {
+                it.status == ExportTaskStatus.RUNNING || it.status == ExportTaskStatus.QUEUED
+            }
+            .flatMap { it.sourceUris.asSequence() }
+            .toSet()
+    }
+
+    /**
      * 获取除指定任务外，其他仍在 QUEUED / RUNNING 的任务所引用的源 Uri 集合（跨任务防误删保护）。
      */
     fun getProtectedSourceUrisExcluding(taskId: String): Set<Uri> {
@@ -181,6 +199,19 @@ object ExportQueueManager {
     fun markSourcesCleaned(taskId: String) {
         updateTaskById(taskId) { item ->
             item.copy(sourceCleaned = true)
+        }
+    }
+
+    /**
+     * 批量标记多个已完成任务的源视频已成功移入回收站/清理。
+     */
+    fun markTasksSourcesCleaned(taskIds: Collection<String>) {
+        if (taskIds.isEmpty()) return
+        val idSet = taskIds.toSet()
+        _tasks.update { list ->
+            list.map { item ->
+                if (item.taskId in idSet) item.copy(sourceCleaned = true) else item
+            }
         }
     }
 

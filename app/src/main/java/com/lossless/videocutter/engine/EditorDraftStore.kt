@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
+import com.lossless.videocutter.util.CrashLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -101,105 +103,117 @@ object EditorDraftStore {
         context: Context,
         nextSegmentId: () -> Long
     ): ValidatedEditorDraft? = withContext(Dispatchers.IO) {
-        val draftFile = File(context.filesDir, DRAFT_FILE_NAME)
-        if (!draftFile.exists() || draftFile.length() <= 0L) return@withContext null
+        try {
+            val draftFile = File(context.filesDir, DRAFT_FILE_NAME)
+            if (!draftFile.exists() || draftFile.length() <= 0L) return@withContext null
 
-        val root = runCatching {
-            JSONObject(draftFile.readText(Charsets.UTF_8))
-        }.getOrNull() ?: run {
-            clearDraftSync(context)
-            return@withContext null
-        }
-
-        val segArray = root.optJSONArray("segments") ?: run {
-            clearDraftSync(context)
-            return@withContext null
-        }
-
-        val savedAtMs = root.optLong("savedAtMs", System.currentTimeMillis())
-        val savedEditedPosMs = root.optLong("editedPositionMs", 0L).coerceAtLeast(0L)
-        val rawCoverUriStr = root.optString("coverSourceUri", "").takeIf { it.isNotBlank() }
-        val rawCoverKeyframeUs = if (root.has("coverKeyframeUs")) root.optLong("coverKeyframeUs", -1L) else -1L
-
-        val validatedSourceMap = LinkedHashMap<Uri, VideoInfo>()
-        val failedUris = HashSet<Uri>()
-        val validSegments = mutableListOf<VideoSegment>()
-        var droppedCount = 0
-
-        for (i in 0 until segArray.length()) {
-            val obj = segArray.optJSONObject(i) ?: continue
-            val uriStr = obj.optString("sourceUri", "").trim()
-            if (uriStr.isEmpty()) {
-                droppedCount++
-                continue
-            }
-            val uri = Uri.parse(uriStr)
-            if (uri in failedUris) {
-                droppedCount++
-                continue
+            val root = runCatching {
+                JSONObject(draftFile.readText(Charsets.UTF_8))
+            }.getOrNull() ?: run {
+                clearDraftSync(context)
+                return@withContext null
             }
 
-            val info = validatedSourceMap[uri] ?: run {
-                val readable = isUriReadable(context, uri)
-                val readInfo = if (readable) {
-                    runCatching { VideoMetadataReader.read(context, uri) }.getOrNull()
-                } else {
-                    null
+            val segArray = root.optJSONArray("segments") ?: run {
+                clearDraftSync(context)
+                return@withContext null
+            }
+
+            val savedAtMs = root.optLong("savedAtMs", System.currentTimeMillis())
+            val savedEditedPosMs = root.optLong("editedPositionMs", 0L).coerceAtLeast(0L)
+            val rawCoverUriStr = root.optString("coverSourceUri", "").takeIf { it.isNotBlank() }
+            val rawCoverKeyframeUs = if (root.has("coverKeyframeUs")) root.optLong("coverKeyframeUs", -1L) else -1L
+
+            val validatedSourceMap = LinkedHashMap<Uri, VideoInfo>()
+            val failedUris = HashSet<Uri>()
+            val validSegments = mutableListOf<VideoSegment>()
+            var droppedCount = 0
+
+            for (i in 0 until segArray.length()) {
+                val obj = segArray.optJSONObject(i) ?: continue
+                val uriStr = obj.optString("sourceUri", "").trim()
+                if (uriStr.isEmpty()) {
+                    droppedCount++
+                    continue
                 }
-                if (readInfo != null && readInfo.durationMs > 0L) {
-                    validatedSourceMap[uri] = readInfo
-                    readInfo
-                } else {
-                    failedUris.add(uri)
-                    null
+                val uri = runCatching { Uri.parse(uriStr) }.getOrNull()
+                if (uri == null) {
+                    droppedCount++
+                    continue
                 }
-            }
+                if (uri in failedUris) {
+                    droppedCount++
+                    continue
+                }
 
-            if (info == null) {
-                droppedCount++
-                continue
-            }
+                val info = validatedSourceMap[uri] ?: run {
+                    val readable = isUriReadable(context, uri)
+                    val readInfo = if (readable) {
+                        runCatching { VideoMetadataReader.read(context, uri) }.getOrNull()
+                    } else {
+                        null
+                    }
+                    if (readInfo != null && readInfo.durationMs > 0L) {
+                        validatedSourceMap[uri] = readInfo
+                        readInfo
+                    } else {
+                        failedUris.add(uri)
+                        null
+                    }
+                }
 
-            val durUs = info.durationMs * 1000L
-            val startUs = obj.optLong("startUs", 0L).coerceIn(0L, durUs)
-            val endUs = obj.optLong("endUs", durUs).coerceIn(0L, durUs)
-            if (endUs - startUs < 50_000L) {
-                droppedCount++
-                continue
-            }
+                if (info == null) {
+                    droppedCount++
+                    continue
+                }
 
-            validSegments.add(
-                VideoSegment(
-                    id = nextSegmentId(),
-                    sourceUri = uri,
-                    sourceName = info.displayName,
-                    startUs = startUs,
-                    endUs = endUs,
-                    sourceDurationUs = durUs,
-                    sourceSizeBytes = info.fileSizeBytes
+                val durUs = (info.durationMs * 1000L).coerceAtLeast(1L)
+                val startUs = obj.optLong("startUs", 0L).coerceIn(0L, durUs)
+                val endUs = obj.optLong("endUs", durUs).coerceIn(0L, durUs)
+                if (endUs - startUs < 50_000L) {
+                    droppedCount++
+                    continue
+                }
+
+                validSegments.add(
+                    VideoSegment(
+                        id = nextSegmentId(),
+                        sourceUri = uri,
+                        sourceName = info.displayName,
+                        startUs = startUs,
+                        endUs = endUs,
+                        sourceDurationUs = durUs,
+                        sourceSizeBytes = info.fileSizeBytes
+                    )
                 )
+            }
+
+            if (validSegments.isEmpty()) {
+                clearDraftSync(context)
+                return@withContext null
+            }
+
+            val activeUris = validSegments.map { it.sourceUri }.toSet()
+            val parsedCoverUri = rawCoverUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }?.takeIf { it in activeUris }
+            val validCoverUs = if (parsedCoverUri != null && rawCoverKeyframeUs >= 0L) rawCoverKeyframeUs else null
+
+            val totalDurMs = validSegments.sumOf { it.durationMs }.coerceAtLeast(0L)
+            ValidatedEditorDraft(
+                sources = validatedSourceMap.values.filter { it.uri in activeUris },
+                segments = validSegments,
+                coverSourceUri = parsedCoverUri,
+                coverKeyframeUs = validCoverUs,
+                editedPositionMs = savedEditedPosMs.coerceIn(0L, totalDurMs),
+                savedAtMs = savedAtMs,
+                droppedMissingCount = droppedCount
             )
-        }
-
-        if (validSegments.isEmpty()) {
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            CrashLogger.recordNonFatal("DraftLoad", t)
             clearDraftSync(context)
-            return@withContext null
+            null
         }
-
-        val activeUris = validSegments.map { it.sourceUri }.toSet()
-        val parsedCoverUri = rawCoverUriStr?.let { Uri.parse(it) }?.takeIf { it in activeUris }
-        val validCoverUs = if (parsedCoverUri != null && rawCoverKeyframeUs >= 0L) rawCoverKeyframeUs else null
-
-        val totalDurMs = validSegments.sumOf { it.durationMs }
-        ValidatedEditorDraft(
-            sources = validatedSourceMap.values.filter { it.uri in activeUris },
-            segments = validSegments,
-            coverSourceUri = parsedCoverUri,
-            coverKeyframeUs = validCoverUs,
-            editedPositionMs = savedEditedPosMs.coerceIn(0L, totalDurMs),
-            savedAtMs = savedAtMs,
-            droppedMissingCount = droppedCount
-        )
     }
 
     private fun isUriReadable(context: Context, uri: Uri): Boolean {

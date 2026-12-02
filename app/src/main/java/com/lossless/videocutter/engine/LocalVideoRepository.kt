@@ -51,7 +51,10 @@ object LocalVideoRepository {
         }
     }
 
-    fun getCachedThumbnail(videoId: Long): Bitmap? = thumbnailCache.get(videoId)
+    fun getCachedThumbnail(videoId: Long): Bitmap? {
+        val bmp = thumbnailCache.get(videoId)
+        return if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) bmp else null
+    }
 
     @Suppress("DEPRECATION")
     suspend fun queryLocalVideos(
@@ -98,85 +101,100 @@ object LocalVideoRepository {
         val sortOrder = "${MediaStore.Video.Media.DATE_MODIFIED} DESC, ${MediaStore.Video.Media._ID} DESC"
 
         val allItems = mutableListOf<LocalVideoItem>()
-        context.contentResolver.query(
-            collection,
-            projection.toTypedArray(),
-            selection,
-            null,
-            sortOrder
-        )?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-            val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
-            val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
-            val modifiedCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
-            val bucketCol = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
-            val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
-            val volumeCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                cursor.getColumnIndex(MediaStore.Video.Media.VOLUME_NAME)
-            } else -1
-            val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
-            } else -1
-            val ownerPkgCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                cursor.getColumnIndex(MediaStore.Video.Media.OWNER_PACKAGE_NAME)
-            } else -1
+        runCatching {
+            context.contentResolver.query(
+                collection,
+                projection.toTypedArray(),
+                selection,
+                null,
+                sortOrder
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndex(MediaStore.Video.Media._ID)
+                if (idCol < 0) return@use
+                val nameCol = cursor.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+                val durationCol = cursor.getColumnIndex(MediaStore.Video.Media.DURATION)
+                val sizeCol = cursor.getColumnIndex(MediaStore.Video.Media.SIZE)
+                val modifiedCol = cursor.getColumnIndex(MediaStore.Video.Media.DATE_MODIFIED)
+                val bucketCol = cursor.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+                val dataCol = cursor.getColumnIndex(MediaStore.Video.Media.DATA)
+                val volumeCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Video.Media.VOLUME_NAME)
+                } else -1
+                val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
+                } else -1
+                val ownerPkgCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Video.Media.OWNER_PACKAGE_NAME)
+                } else -1
 
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(idCol)
-                val name = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "未命名视频.mp4"
-                val duration = if (!cursor.isNull(durationCol)) cursor.getLong(durationCol).coerceAtLeast(0L) else 0L
-                var size = if (!cursor.isNull(sizeCol)) cursor.getLong(sizeCol).coerceAtLeast(0L) else 0L
-                val modified = if (!cursor.isNull(modifiedCol)) cursor.getLong(modifiedCol).coerceAtLeast(0L) else 0L
-                val dataPath = if (dataCol >= 0) cursor.getString(dataCol).orEmpty() else ""
-                val rawRelPath = if (relPathCol >= 0) cursor.getString(relPathCol).orEmpty() else ""
-                val ownerPkg = if (ownerPkgCol >= 0) cursor.getString(ownerPkgCol).orEmpty() else ""
+                while (cursor.moveToNext()) {
+                    if (cursor.isNull(idCol)) continue
+                    val id = cursor.getLong(idCol)
+                    val name = if (nameCol >= 0 && !cursor.isNull(nameCol)) {
+                        cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: "未命名视频.mp4"
+                    } else {
+                        "未命名视频.mp4"
+                    }
+                    val duration = if (durationCol >= 0 && !cursor.isNull(durationCol)) {
+                        cursor.getLong(durationCol).coerceAtLeast(0L)
+                    } else 0L
+                    var size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) {
+                        cursor.getLong(sizeCol).coerceAtLeast(0L)
+                    } else 0L
+                    val modified = if (modifiedCol >= 0 && !cursor.isNull(modifiedCol)) {
+                        cursor.getLong(modifiedCol).coerceAtLeast(0L)
+                    } else 0L
+                    val dataPath = if (dataCol >= 0 && !cursor.isNull(dataCol)) cursor.getString(dataCol).orEmpty() else ""
+                    val rawRelPath = if (relPathCol >= 0 && !cursor.isNull(relPathCol)) cursor.getString(relPathCol).orEmpty() else ""
+                    val ownerPkg = if (ownerPkgCol >= 0 && !cursor.isNull(ownerPkgCol)) cursor.getString(ownerPkgCol).orEmpty() else ""
 
-                val relPath = rawRelPath.trim('/').ifEmpty {
-                    dataPath.substringBeforeLast('/', "").substringAfterLast("/0/", "").trim('/')
-                }
-                val folder = (if (bucketCol >= 0) cursor.getString(bucketCol).orEmpty() else "")
-                    .ifBlank { relPath.substringAfterLast('/').ifBlank { "默认目录" } }
-                val folderKey = if (relPath.isNotBlank()) "$folder|$relPath" else folder
-                val volumeName = if (volumeCol >= 0) cursor.getString(volumeCol).orEmpty() else ""
+                    val relPath = rawRelPath.trim('/').ifEmpty {
+                        dataPath.substringBeforeLast('/', "").substringAfterLast("/0/", "").trim('/')
+                    }
+                    val folder = (if (bucketCol >= 0 && !cursor.isNull(bucketCol)) cursor.getString(bucketCol).orEmpty() else "")
+                        .ifBlank { relPath.substringAfterLast('/').ifBlank { "默认目录" } }
+                    val folderKey = if (relPath.isNotBlank()) "$folder|$relPath" else folder
+                    val volumeName = if (volumeCol >= 0 && !cursor.isNull(volumeCol)) cursor.getString(volumeCol).orEmpty() else ""
 
-                val itemCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && volumeName.isNotBlank()) {
-                    MediaStore.Video.Media.getContentUri(volumeName)
-                } else {
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                }
-                val uri = ContentUris.withAppendedId(itemCollection, id)
+                    val itemCollection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && volumeName.isNotBlank()) {
+                        runCatching { MediaStore.Video.Media.getContentUri(volumeName) }
+                            .getOrDefault(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                    } else {
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    }
+                    val uri = ContentUris.withAppendedId(itemCollection, id)
 
-                // 若刚写入的条目 MediaStore 尚未异步填充 SIZE 列，使用底层文件描述符 statSize 兜底读取
-                if (size <= 0L) {
-                    size = runCatching {
-                        context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
-                    }.getOrDefault(0L).coerceAtLeast(0L)
-                }
+                    // 若刚写入的条目 MediaStore 尚未异步填充 SIZE 列，使用底层文件描述符 statSize 兜底读取
+                    if (size <= 0L) {
+                        size = runCatching {
+                            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: 0L
+                        }.getOrDefault(0L).coerceAtLeast(0L)
+                    }
 
-                val isAppExported = folder == APP_EXPORT_FOLDER_NAME ||
-                    relPath.contains(APP_EXPORT_FOLDER_NAME) ||
-                    dataPath.contains("/$APP_EXPORT_FOLDER_NAME/") ||
-                    (ownerPkg.isNotBlank() && ownerPkg == context.packageName)
+                    val isAppExported = folder == APP_EXPORT_FOLDER_NAME ||
+                        relPath.contains(APP_EXPORT_FOLDER_NAME) ||
+                        dataPath.contains("/$APP_EXPORT_FOLDER_NAME/") ||
+                        (ownerPkg.isNotBlank() && ownerPkg == context.packageName)
 
-                val isUserZeroPath = dataPath.startsWith(MAIN_USER_ZERO_PREFIX, ignoreCase = true)
+                    val isUserZeroPath = dataPath.startsWith(MAIN_USER_ZERO_PREFIX, ignoreCase = true)
 
-                allItems.add(
-                    LocalVideoItem(
-                        id = id,
-                        contentUri = uri,
-                        displayName = name,
-                        durationMs = duration,
-                        sizeBytes = size,
-                        dateModifiedSec = modified,
-                        folderName = folder,
-                        relativePath = relPath,
-                        folderKey = folderKey,
-                        dataPath = dataPath,
-                        isMainUserZeroStorage = isUserZeroPath,
-                        isAppExportedVideo = isAppExported
+                    allItems.add(
+                        LocalVideoItem(
+                            id = id,
+                            contentUri = uri,
+                            displayName = name,
+                            durationMs = duration,
+                            sizeBytes = size,
+                            dateModifiedSec = modified,
+                            folderName = folder,
+                            relativePath = relPath,
+                            folderKey = folderKey,
+                            dataPath = dataPath,
+                            isMainUserZeroStorage = isUserZeroPath,
+                            isAppExportedVideo = isAppExported
+                        )
                     )
-                )
+                }
             }
         }
 
@@ -230,13 +248,20 @@ object LocalVideoRepository {
                         retriever.getScaledFrameAtTime(
                             0L,
                             MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
-                            240,
-                            135
+                            180,
+                            102
                         )
                     } else {
-                        retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        val full = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                        if (full != null) {
+                            val scaled = Bitmap.createScaledBitmap(full, 180, 102, true)
+                            if (scaled !== full) runCatching { full.recycle() }
+                            scaled
+                        } else {
+                            null
+                        }
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     null
                 } finally {
                     runCatching { retriever.release() }

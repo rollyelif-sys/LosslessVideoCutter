@@ -1,5 +1,6 @@
 package com.lossless.videocutter.service
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -20,6 +21,8 @@ import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.model.QueueThermalState
+import com.lossless.videocutter.util.CrashLogger
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -38,7 +41,10 @@ import kotlin.math.roundToInt
  */
 class ExportForegroundService : Service() {
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val serviceExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        CrashLogger.recordNonFatal("ExportForegroundService", throwable)
+    }
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + serviceExceptionHandler)
     private var observeJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotifyClockMs: Long = 0L
@@ -369,10 +375,20 @@ class ExportForegroundService : Service() {
             val intent = Intent(appCtx, ExportForegroundService::class.java).apply {
                 action = ACTION_START_OR_SYNC
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ContextCompatStarter.startForeground(appCtx, intent)
-            } else {
-                appCtx.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    ContextCompatStarter.startForeground(appCtx, intent)
+                } else {
+                    appCtx.startService(intent)
+                }
+            } catch (e: SecurityException) {
+                CrashLogger.recordNonFatal("StartFGS_Security", e)
+            } catch (t: Throwable) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && t is ForegroundServiceStartNotAllowedException) {
+                    CrashLogger.recordNonFatal("StartFGS_NotAllowed", t)
+                } else {
+                    CrashLogger.recordNonFatal("StartFGS_Other", t)
+                }
             }
         }
 

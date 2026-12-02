@@ -502,10 +502,28 @@ object MediaStoreExporter {
             currentCoroutineContext().ensureActive()
 
             val treeDoc = DocumentFile.fromTreeUri(context, treeUri)
-                ?: throw IOException("无法访问自定义导出文件夹，请重新选择导出位置")
             val createName = outputFileName.removeSuffix(".mp4")
-            val docFile = treeDoc.createFile("video/mp4", createName)
-                ?: throw IOException("无法在自定义文件夹中创建视频文件，请检查目录权限与剩余空间")
+            val docFile = if (treeDoc != null && treeDoc.exists() && treeDoc.isDirectory && treeDoc.canWrite()) {
+                treeDoc.createFile("video/mp4", createName)
+            } else {
+                null
+            }
+
+            // 若导出期间自定义 SAF 目录被删除/卸载/权限失效，直接把已生成的临时成品回退写入系统公共 MediaStore
+            if (docFile == null) {
+                return commitStagedVideoToPublicMediaStore(
+                    context = context,
+                    tempCacheFile = tempCacheFile,
+                    totalOriginalSizeBytes = totalOriginalSizeBytes,
+                    sourceCount = sourceCount,
+                    segments = segments,
+                    actualMode = actualMode,
+                    outputFileName = outputFileName,
+                    startClockMs = startClockMs,
+                    fallbackNotice = "自定义导出目录已失效，已自动回退保存至系统相册「Movies/$OUTPUT_SUBFOLDER」",
+                    onProgress = onProgress
+                )
+            }
             createdDocFile = docFile
 
             val stagedSize = tempCacheFile.length().coerceAtLeast(0L)
@@ -544,6 +562,114 @@ object MediaStoreExporter {
         } finally {
             if (tempCacheFile.exists()) {
                 runCatching { tempCacheFile.delete() }
+            }
+        }
+    }
+
+    /**
+     * 将已经生成在 `cacheDir/export_temp` 中的临时成品视频回退写入系统公共 MediaStore（Movies/无损剪辑/），
+     * 拷贝完毕后立即删除临时文件。
+     */
+    @Suppress("DEPRECATION")
+    private suspend fun commitStagedVideoToPublicMediaStore(
+        context: Context,
+        tempCacheFile: File,
+        totalOriginalSizeBytes: Long,
+        sourceCount: Int,
+        segments: List<VideoSegment>,
+        actualMode: ExportMode,
+        outputFileName: String,
+        startClockMs: Long,
+        fallbackNotice: String,
+        onProgress: (Float, Int, Int) -> Unit
+    ): ExportResult {
+        val displayPath = "Movies/$OUTPUT_SUBFOLDER/$outputFileName"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val relativePath = "${Environment.DIRECTORY_MOVIES}/$OUTPUT_SUBFOLDER"
+            val nowSec = System.currentTimeMillis() / 1000L
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, outputFileName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
+                put(MediaStore.Video.Media.DATE_ADDED, nowSec)
+                put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val outputUri = resolver.insert(collection, values)
+                ?: throw IOException("无法在系统相册目录 Movies/$OUTPUT_SUBFOLDER 创建输出文件")
+            try {
+                val stagedSize = tempCacheFile.length().coerceAtLeast(0L)
+                copyTempFileToMediaStore(context, tempCacheFile, outputUri, segments.size, onProgress)
+                runCatching { tempCacheFile.delete() }
+
+                val actualSizeBytes = queryActualStatSize(context, outputUri).takeIf { it > 0L } ?: stagedSize
+                val estimatedDurMs = segments.sumOf { it.durationMs }.coerceAtLeast(1L)
+                val actualDurationMs = readActualDurationMs(context, outputUri, estimatedDurMs)
+                val finishSec = System.currentTimeMillis() / 1000L
+                val doneValues = ContentValues().apply {
+                    put(MediaStore.Video.Media.IS_PENDING, 0)
+                    put(MediaStore.Video.Media.DATE_MODIFIED, finishSec)
+                    if (actualSizeBytes > 0L) put(MediaStore.Video.Media.SIZE, actualSizeBytes)
+                    if (actualDurationMs > 0L) put(MediaStore.Video.Media.DURATION, actualDurationMs)
+                }
+                resolver.update(outputUri, doneValues, null, null)
+                onProgress(1f, segments.size, segments.size)
+
+                return ExportResult(
+                    outputUri = outputUri,
+                    displayName = outputFileName,
+                    displayPath = displayPath,
+                    elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
+                    outputSizeBytes = actualSizeBytes,
+                    originalSizeBytes = totalOriginalSizeBytes,
+                    segmentCount = segments.size,
+                    sourceVideoCount = sourceCount,
+                    exportMode = actualMode,
+                    fallbackNotice = fallbackNotice
+                )
+            } catch (t: Throwable) {
+                runCatching { resolver.delete(outputUri, null, null) }
+                throw t
+            }
+        } else {
+            val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
+            val outputDir = File(moviesDir, OUTPUT_SUBFOLDER)
+            if (!outputDir.exists() && !outputDir.mkdirs()) {
+                throw IOException("无法创建输出目录: ${outputDir.absolutePath}")
+            }
+            val outputFile = File(outputDir, outputFileName)
+            try {
+                tempCacheFile.copyTo(outputFile, overwrite = true)
+                runCatching { tempCacheFile.delete() }
+                val scannedUri = withTimeoutOrNull(3_000L) {
+                    suspendCancellableCoroutine<Uri?> { cont ->
+                        MediaScannerConnection.scanFile(
+                            context,
+                            arrayOf(outputFile.absolutePath),
+                            arrayOf("video/mp4")
+                        ) { _, uri ->
+                            if (cont.isActive) cont.resume(uri)
+                        }
+                    }
+                }
+                onProgress(1f, segments.size, segments.size)
+                return ExportResult(
+                    outputUri = scannedUri ?: Uri.fromFile(outputFile),
+                    displayName = outputFileName,
+                    displayPath = displayPath,
+                    elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
+                    outputSizeBytes = outputFile.length(),
+                    originalSizeBytes = totalOriginalSizeBytes,
+                    segmentCount = segments.size,
+                    sourceVideoCount = sourceCount,
+                    exportMode = actualMode,
+                    fallbackNotice = fallbackNotice
+                )
+            } catch (t: Throwable) {
+                runCatching { if (outputFile.exists()) outputFile.delete() }
+                throw t
             }
         }
     }

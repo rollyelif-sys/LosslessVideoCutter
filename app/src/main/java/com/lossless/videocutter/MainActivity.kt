@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.lossless.videocutter.ui.MainScreen
 import com.lossless.videocutter.ui.theme.LosslessCutterTheme
+import com.lossless.videocutter.util.CrashLogger
 
 class MainActivity : ComponentActivity() {
 
@@ -19,6 +20,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLogger.install(applicationContext)
+        CrashLogger.recordBreadcrumb("MainActivity.onCreate")
         enableEdgeToEdge()
         if (savedInstanceState == null) {
             pendingIncomingUri = extractVideoUriFromIntent(intent)

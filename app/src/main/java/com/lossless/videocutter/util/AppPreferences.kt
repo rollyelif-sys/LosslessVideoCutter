@@ -17,6 +17,7 @@ object AppPreferences {
     private const val KEY_CUSTOM_EXPORT_DISPLAY_PATH = "custom_export_display_path"
     private const val KEY_AUTO_CLEAN_ON_EXIT = "auto_clean_on_exit"
     private const val KEY_HDR_TO_SDR_ENABLED = "hdr_to_sdr_enabled"
+    private const val KEY_AUTO_CLEAN_SOURCE_AFTER_EXPORT = "auto_clean_source_after_export"
 
     const val DEFAULT_EXPORT_DISPLAY_LABEL = "系统相册 · Movies/无损剪辑"
 
@@ -24,49 +25,73 @@ object AppPreferences {
         context.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
 
     fun getCustomExportTreeUri(context: Context): Uri? {
-        val raw = prefs(context).getString(KEY_CUSTOM_EXPORT_TREE_URI, null)
-        return raw?.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        return runCatching {
+            val raw = prefs(context).getString(KEY_CUSTOM_EXPORT_TREE_URI, null)
+            raw?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+        }.getOrNull()
     }
 
     fun getCustomExportDisplayPath(context: Context): String? {
-        return prefs(context).getString(KEY_CUSTOM_EXPORT_DISPLAY_PATH, null)
-            ?.takeIf { it.isNotBlank() }
+        return runCatching {
+            prefs(context).getString(KEY_CUSTOM_EXPORT_DISPLAY_PATH, null)
+                ?.takeIf { it.isNotBlank() }
+        }.getOrNull()
     }
 
     fun setCustomExportTree(context: Context, treeUri: Uri): String {
         val displayPath = resolveTreeDisplayPath(context, treeUri)
-        prefs(context).edit()
-            .putString(KEY_CUSTOM_EXPORT_TREE_URI, treeUri.toString())
-            .putString(KEY_CUSTOM_EXPORT_DISPLAY_PATH, displayPath)
-            .apply()
+        runCatching {
+            prefs(context).edit()
+                .putString(KEY_CUSTOM_EXPORT_TREE_URI, treeUri.toString())
+                .putString(KEY_CUSTOM_EXPORT_DISPLAY_PATH, displayPath)
+                .apply()
+        }
         return displayPath
     }
 
     fun clearCustomExportTree(context: Context) {
-        prefs(context).edit()
-            .remove(KEY_CUSTOM_EXPORT_TREE_URI)
-            .remove(KEY_CUSTOM_EXPORT_DISPLAY_PATH)
-            .apply()
+        runCatching {
+            prefs(context).edit()
+                .remove(KEY_CUSTOM_EXPORT_TREE_URI)
+                .remove(KEY_CUSTOM_EXPORT_DISPLAY_PATH)
+                .apply()
+        }
     }
 
     fun isAutoCleanOnExitEnabled(context: Context): Boolean {
-        return prefs(context).getBoolean(KEY_AUTO_CLEAN_ON_EXIT, false)
+        return runCatching { prefs(context).getBoolean(KEY_AUTO_CLEAN_ON_EXIT, false) }.getOrDefault(false)
     }
 
     fun setAutoCleanOnExitEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit()
-            .putBoolean(KEY_AUTO_CLEAN_ON_EXIT, enabled)
-            .apply()
+        runCatching {
+            prefs(context).edit()
+                .putBoolean(KEY_AUTO_CLEAN_ON_EXIT, enabled)
+                .apply()
+        }
     }
 
     fun isHdrToSdrEnabled(context: Context): Boolean {
-        return prefs(context).getBoolean(KEY_HDR_TO_SDR_ENABLED, false)
+        return runCatching { prefs(context).getBoolean(KEY_HDR_TO_SDR_ENABLED, false) }.getOrDefault(false)
     }
 
     fun setHdrToSdrEnabled(context: Context, enabled: Boolean) {
-        prefs(context).edit()
-            .putBoolean(KEY_HDR_TO_SDR_ENABLED, enabled)
-            .apply()
+        runCatching {
+            prefs(context).edit()
+                .putBoolean(KEY_HDR_TO_SDR_ENABLED, enabled)
+                .apply()
+        }
+    }
+
+    fun isAutoCleanSourceAfterExportEnabled(context: Context): Boolean {
+        return runCatching { prefs(context).getBoolean(KEY_AUTO_CLEAN_SOURCE_AFTER_EXPORT, false) }.getOrDefault(false)
+    }
+
+    fun setAutoCleanSourceAfterExportEnabled(context: Context, enabled: Boolean) {
+        runCatching {
+            prefs(context).edit()
+                .putBoolean(KEY_AUTO_CLEAN_SOURCE_AFTER_EXPORT, enabled)
+                .apply()
+        }
     }
 
     /**

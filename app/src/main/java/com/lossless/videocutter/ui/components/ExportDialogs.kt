@@ -34,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -66,6 +67,8 @@ import kotlin.math.roundToInt
 fun EnqueuedQuickSwitchBanner(
     visible: Boolean,
     activeQueueCount: Int,
+    autoCleanSourceAfterExport: Boolean,
+    onToggleAutoCleanSourceAfterExport: (Boolean) -> Unit,
     onPickNextVideo: () -> Unit,
     onStayHere: () -> Unit,
     modifier: Modifier = Modifier
@@ -105,6 +108,36 @@ fun EnqueuedQuickSwitchBanner(
                             text = "后台处理中 ($activeQueueCount)",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFFCBD5E1)
+                        )
+                    }
+                }
+
+                // 自动清理源视频状态提示与快捷开启/关闭入口
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (autoCleanSourceAfterExport) {
+                            "♻ 导出完成后将自动询问移入回收站"
+                        } else {
+                            "导出后自动清理源视频：未开启"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (autoCleanSourceAfterExport) Color(0xFF86EFAC) else Color(0xFF94A3B8),
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { onToggleAutoCleanSourceAfterExport(!autoCleanSourceAfterExport) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(26.dp)
+                    ) {
+                        Text(
+                            text = if (autoCleanSourceAfterExport) "关闭" else "一键开启",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (autoCleanSourceAfterExport) Color(0xFFCBD5E1) else Color(0xFF38BDF8)
                         )
                     }
                 }
@@ -153,12 +186,15 @@ fun EnqueuedQuickSwitchBanner(
 fun ExportQueueBottomSheet(
     tasks: List<ExportTask>,
     thermalState: QueueThermalState,
+    autoCleanSourceAfterExport: Boolean,
+    onToggleAutoCleanSourceAfterExport: (Boolean) -> Unit,
     onResumeFromThermalPause: () -> Unit,
     onCancelRunningTask: (String) -> Unit,
     onRemoveQueuedTask: (String) -> Unit,
     onClearFinishedTasks: () -> Unit,
     onPlayOutput: (ExportResult) -> Unit,
     onCleanSourceVideos: (ExportTask) -> Unit,
+    onCleanAllCompletedSources: (List<ExportTask>) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -172,6 +208,17 @@ fun ExportQueueBottomSheet(
                 it.status == ExportTaskStatus.CANCELLED
         }
         .asReversed()
+    val cleanableCompletedTasks = finishedTasks.filter {
+        it.status == ExportTaskStatus.COMPLETED &&
+            !it.sourceCleaned &&
+            it.result != null &&
+            it.result.outputSizeBytes > 0L &&
+            it.sourceUris.isNotEmpty()
+    }
+    val totalCleanableSourceCount = cleanableCompletedTasks
+        .flatMap { it.sourceUris }
+        .distinct()
+        .size
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -213,6 +260,71 @@ fun ExportQueueBottomSheet(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // 导出后自动清理源视频快捷开关条
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "导出完成后自动清理源视频",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (autoCleanSourceAfterExport) {
+                                "已开启：校验无误后自动唤起系统回收站确认（30天可恢复）"
+                            } else {
+                                "未开启：可手动清理单条或一键批量清理已完成任务"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (autoCleanSourceAfterExport) Color(0xFF4ADE80) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = autoCleanSourceAfterExport,
+                        onCheckedChange = onToggleAutoCleanSourceAfterExport
+                    )
+                }
+            }
+
+            if (cleanableCompletedTasks.size >= 2 && totalCleanableSourceCount > 0) {
+                Spacer(modifier = Modifier.height(8.dp))
+                FilledTonalButton(
+                    onClick = { onCleanAllCompletedSources(cleanableCompletedTasks) },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "一键清理全部已完成任务的源视频（${cleanableCompletedTasks.size} 个任务 · 共 $totalCleanableSourceCount 个源视频）",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 

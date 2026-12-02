@@ -3,8 +3,11 @@ package com.lossless.videocutter.ui
 import android.Manifest
 import android.app.Activity
 import android.app.RecoverableSecurityException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -45,6 +48,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -81,6 +85,7 @@ import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.ui.components.CoverPreviewDialog
+import com.lossless.videocutter.ui.components.CrashReportDialog
 import com.lossless.videocutter.ui.components.DraftRecoveryDialog
 import com.lossless.videocutter.ui.components.EditorToolBar
 import com.lossless.videocutter.ui.components.EnqueuedQuickSwitchBanner
@@ -92,6 +97,7 @@ import com.lossless.videocutter.ui.components.SettingsBottomSheet
 import com.lossless.videocutter.ui.components.SpecOutlierBottomSheet
 import com.lossless.videocutter.ui.components.StorageInsufficientDialog
 import com.lossless.videocutter.ui.components.VideoInfoHeader
+import com.lossless.videocutter.util.CrashLogger
 import com.lossless.videocutter.util.FormatUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -173,23 +179,24 @@ fun MainScreen(
     var permissionVersion by remember { mutableIntStateOf(0) }
     var askedNotificationPermission by remember { mutableStateOf(false) }
 
-    // 清理源视频状态（Android 11+ 系统回收站回调 & Android 10 及以下二次确认与 RecoverableSecurityException 续删队列）
-    var pendingTrashTaskId by remember { mutableStateOf<String?>(null) }
-    var pendingTrashCount by remember { mutableIntStateOf(0) }
-    var legacyDeleteRequest by remember { mutableStateOf<Pair<String, List<Uri>>?>(null) }
-    var pendingRecoverableDeleteQueue by remember { mutableStateOf<Triple<String, Uri, List<Uri>>?>(null) }
+    // 清理源视频状态（统一支持单任务/多任务批量合并清理：Android 11+ 系统回收站 & Android 10 及以下二次确认与 RecoverableSecurityException 续删队列）
+    val playerRef = remember { mutableStateOf<ExoPlayer?>(null) }
+    var isPlayerReleased by remember { mutableStateOf(false) }
+    var pendingTrashBatch by remember { mutableStateOf<Pair<List<String>, List<Uri>>?>(null) }
+    var legacyDeleteRequest by remember { mutableStateOf<Pair<List<String>, List<Uri>>?>(null) }
+    var pendingRecoverableDeleteQueue by remember { mutableStateOf<Triple<List<String>, Uri, List<Uri>>?>(null) }
     var pendingNextRecoverableSender by remember { mutableStateOf<android.content.IntentSender?>(null) }
 
     val trashRequestLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
-        val taskId = pendingTrashTaskId
-        val count = pendingTrashCount
-        pendingTrashTaskId = null
-        pendingTrashCount = 0
-        if (result.resultCode == Activity.RESULT_OK && taskId != null) {
-            viewModel.markTaskSourcesCleaned(taskId)
-            viewModel.showToastMessage("已将 $count 个源视频移入系统回收站（30 天内可恢复）")
+        val batch = pendingTrashBatch
+        pendingTrashBatch = null
+        if (result.resultCode == Activity.RESULT_OK && batch != null) {
+            val (taskIds, uris) = batch
+            playerRef.value?.pause()
+            viewModel.onSourceVideosCleaned(taskIds, uris.toSet())
+            viewModel.showToastMessage("已将 ${uris.size} 个源视频移入回收站（30 天内可恢复）")
         }
     }
 
@@ -199,10 +206,10 @@ fun MainScreen(
         val pending = pendingRecoverableDeleteQueue
         pendingRecoverableDeleteQueue = null
         if (result.resultCode == Activity.RESULT_OK && pending != null) {
-            val (taskId, approvedUri, remainingUris) = pending
+            val (taskIds, approvedUri, remainingUris) = pending
             uiScope.launch {
                 val allToProcess = listOf(approvedUri) + remainingUris
-                var deletedCount = 0
+                val deletedUris = mutableSetOf<Uri>()
                 var nextNeedUri: Uri? = null
                 var nextRemaining = emptyList<Uri>()
                 var nextSender: android.content.IntentSender? = null
@@ -212,7 +219,7 @@ fun MainScreen(
                         val uri = allToProcess[idx]
                         try {
                             if (context.contentResolver.delete(uri, null, null) > 0) {
-                                deletedCount++
+                                deletedUris.add(uri)
                             }
                         } catch (se: SecurityException) {
                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && se is RecoverableSecurityException) {
@@ -228,11 +235,16 @@ fun MainScreen(
                 }
 
                 if (nextSender != null && nextNeedUri != null) {
-                    pendingRecoverableDeleteQueue = Triple(taskId, nextNeedUri!!, nextRemaining)
+                    if (deletedUris.isNotEmpty()) {
+                        playerRef.value?.pause()
+                        viewModel.onSourceVideosCleaned(emptyList(), deletedUris)
+                    }
+                    pendingRecoverableDeleteQueue = Triple(taskIds, nextNeedUri!!, nextRemaining)
                     pendingNextRecoverableSender = nextSender
-                } else if (deletedCount > 0) {
-                    viewModel.markTaskSourcesCleaned(taskId)
-                    viewModel.showToastMessage("已删除 $deletedCount 个原视频")
+                } else if (deletedUris.isNotEmpty()) {
+                    playerRef.value?.pause()
+                    viewModel.onSourceVideosCleaned(taskIds, deletedUris)
+                    viewModel.showToastMessage("已将 ${deletedUris.size} 个源视频移入回收站")
                 }
             }
         }
@@ -301,12 +313,93 @@ fun MainScreen(
                 setSeekParameters(SeekParameters.EXACT)
             }
     }
+    SideEffect {
+        playerRef.value = exoPlayer
+    }
+
+    val triggerBatchCleanSourceVideos: (List<ExportTask>, Boolean) -> Unit = { targetTasks, isAutoTrigger ->
+        CrashLogger.recordBreadcrumb("触发源视频清理(auto=$isAutoTrigger, tasks=${targetTasks.size})")
+        uiScope.launch {
+            handleCleanSourceVideosBatch(
+                context = context,
+                tasks = targetTasks,
+                isAutoTrigger = isAutoTrigger,
+                onShowToast = viewModel::showToastMessage,
+                onLaunchAndroid11Trash = { taskIds, deletableUris ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                            return@handleCleanSourceVideosBatch
+                        }
+                        // MediaStore.createTrashRequest 仅接受 MediaStore 权威 URI，提前过滤 SAF 文档 URI 避免整批报错
+                        val mediaStoreUris = deletableUris.filter { it.authority == MediaStore.AUTHORITY }
+                        val safSkipped = deletableUris.size - mediaStoreUris.size
+                        if (safSkipped > 0 && !isAutoTrigger) {
+                            viewModel.showToastMessage("已跳过 $safSkipped 个 SAF 来源文件（仅相册媒体库支持系统回收站）")
+                        }
+                        if (mediaStoreUris.isEmpty()) {
+                            if (!isAutoTrigger && safSkipped == 0) {
+                                viewModel.showToastMessage("当前文件来源不支持系统回收站，请到系统相册手动清理")
+                            }
+                        } else {
+                            try {
+                                val pendingIntent = MediaStore.createTrashRequest(
+                                    context.contentResolver,
+                                    mediaStoreUris,
+                                    true
+                                )
+                                pendingTrashBatch = taskIds to mediaStoreUris
+                                trashRequestLauncher.launch(
+                                    IntentSenderRequest.Builder(pendingIntent.intentSender).build()
+                                )
+                            } catch (e: SecurityException) {
+                                pendingTrashBatch = null
+                                CrashLogger.recordNonFatal("TrashRequest_Security", e)
+                                if (!isAutoTrigger) viewModel.showToastMessage("无权限访问回收站，请到系统相册手动清理")
+                            } catch (e: IllegalArgumentException) {
+                                pendingTrashBatch = null
+                                CrashLogger.recordNonFatal("TrashRequest_IllegalArg", e)
+                                if (!isAutoTrigger) viewModel.showToastMessage("部分文件来源不支持系统回收站，请到系统相册手动清理")
+                            } catch (e: IntentSender.SendIntentException) {
+                                pendingTrashBatch = null
+                                CrashLogger.recordNonFatal("TrashRequest_SendIntent", e)
+                                if (!isAutoTrigger) viewModel.showToastMessage("系统回收站弹窗唤起失败，请稍后重试")
+                            } catch (t: Throwable) {
+                                pendingTrashBatch = null
+                                CrashLogger.recordNonFatal("TrashRequest_Other", t)
+                                if (!isAutoTrigger) viewModel.showToastMessage("无法唤起系统回收站，请到系统相册手动清理")
+                            }
+                        }
+                    }
+                },
+                onRequestLegacyConfirm = { taskIds, deletableUris ->
+                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                        deletableUris.isNotEmpty()
+                    ) {
+                        legacyDeleteRequest = taskIds to deletableUris
+                    }
+                }
+            )
+        }
+    }
+
+    // 监听自动清理源视频队列：仅在当前无活跃回收站/删除弹窗时消费，防止连续完成任务相互覆盖回调
+    LaunchedEffect(uiState.pendingAutoCleanTasks, pendingTrashBatch, legacyDeleteRequest) {
+        val batch = uiState.pendingAutoCleanTasks
+        if (batch.isNotEmpty() && pendingTrashBatch == null && legacyDeleteRequest == null) {
+            viewModel.consumePendingAutoCleanTasks()
+            triggerBatchCleanSourceVideos(batch, true)
+        }
+    }
 
     val seekExoToEditedMs: (Long) -> Unit = { editedMs ->
-        val state = viewModel.uiState.value
-        state.mapEditedToSource(editedMs)?.let { m ->
-            if (exoPlayer.mediaItemCount > m.segmentIndex) {
-                exoPlayer.seekTo(m.segmentIndex, m.offsetInSegmentMs)
+        if (!isPlayerReleased) {
+            val state = viewModel.uiState.value
+            state.mapEditedToSource(editedMs)?.let { m ->
+                runCatching {
+                    if (exoPlayer.mediaItemCount > m.segmentIndex && m.segmentIndex >= 0) {
+                        exoPlayer.seekTo(m.segmentIndex, m.offsetInSegmentMs.coerceAtLeast(0L))
+                    }
+                }.onFailure { CrashLogger.recordNonFatal("ExoSeek", it) }
             }
         }
     }
@@ -331,38 +424,42 @@ fun MainScreen(
     }
 
     val startScrub: () -> Unit = {
-        if (!isScrubbing) {
-            wasPlayingBeforeScrub = exoPlayer.isPlaying
-            exoPlayer.pause()
+        if (!isScrubbing && !isPlayerReleased) {
+            wasPlayingBeforeScrub = runCatching { exoPlayer.isPlaying }.getOrDefault(false)
+            runCatching { exoPlayer.pause() }
             scrubbingPositionMs = viewModel.uiState.value.editedPositionMs
             isScrubbing = true
             viewModel.setScrubbing(true)
-            exoPlayer.setScrubbingModeEnabled(true)
-            exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            runCatching { exoPlayer.setScrubbingModeEnabled(true) }
+                .onFailure { CrashLogger.recordNonFatal("ExoScrubEnable", it) }
+            runCatching { exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC) }
         }
     }
 
     val updateScrub: (Long) -> Unit = { editedMs ->
-        val clamped = editedMs.coerceIn(0L, viewModel.uiState.value.editedDurationMs)
+        val clamped = editedMs.coerceIn(0L, viewModel.uiState.value.editedDurationMs.coerceAtLeast(0L))
         scrubbingPositionMs = clamped
         scrubSeekFlow.value = clamped
     }
 
     val finishScrub: (Long) -> Unit = { editedMs ->
         val state = viewModel.uiState.value
-        val clamped = editedMs.coerceIn(0L, state.editedDurationMs)
+        val clamped = editedMs.coerceIn(0L, state.editedDurationMs.coerceAtLeast(0L))
         scrubSeekFlow.value = null
         scrubbingPositionMs = clamped
-        exoPlayer.setScrubbingModeEnabled(false)
-        exoPlayer.setSeekParameters(SeekParameters.EXACT)
+        if (!isPlayerReleased) {
+            runCatching { exoPlayer.setScrubbingModeEnabled(false) }
+                .onFailure { CrashLogger.recordNonFatal("ExoScrubDisable", it) }
+            runCatching { exoPlayer.setSeekParameters(SeekParameters.EXACT) }
+        }
         viewModel.updateEditedPosition(clamped, syncSelectedToPlayhead = true)
         seekExoToEditedMs(clamped)
         val shouldResume = wasPlayingBeforeScrub
         wasPlayingBeforeScrub = false
         isScrubbing = false
         viewModel.setScrubbing(false)
-        if (shouldResume && clamped < state.editedDurationMs - 50L) {
-            exoPlayer.play()
+        if (!isPlayerReleased && shouldResume && clamped < state.editedDurationMs - 50L) {
+            runCatching { exoPlayer.play() }
         }
     }
 
@@ -391,7 +488,10 @@ fun MainScreen(
         exoPlayer.addListener(playerListener)
 
         val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) {
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.setAppForegroundState(true)
+            } else if (event == Lifecycle.Event.ON_PAUSE) {
+                viewModel.setAppForegroundState(false)
                 exoPlayer.pause()
                 scrubSeekFlow.value = null
                 wasPlayingBeforeScrub = false
@@ -407,9 +507,11 @@ fun MainScreen(
         lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
 
         onDispose {
+            isPlayerReleased = true
+            playerRef.value = null
             lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-            exoPlayer.removeListener(playerListener)
-            exoPlayer.release()
+            runCatching { exoPlayer.removeListener(playerListener) }
+            runCatching { exoPlayer.release() }
         }
     }
 
@@ -700,13 +802,19 @@ fun MainScreen(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
-                                    player = exoPlayer
+                                    if (!isPlayerReleased) {
+                                        player = exoPlayer
+                                    }
                                 }
                             },
                             update = { view ->
-                                if (view.player !== exoPlayer) {
-                                    view.player = exoPlayer
+                                val target = if (isPlayerReleased) null else exoPlayer
+                                if (view.player !== target) {
+                                    runCatching { view.player = target }
                                 }
+                            },
+                            onRelease = { view ->
+                                runCatching { view.player = null }
                             },
                             modifier = Modifier
                                 .matchParentSize()
@@ -985,10 +1093,12 @@ fun MainScreen(
                 }
             }
 
-            // 提交导出后的底部 5 秒非阻塞快捷切换浮条（「选下一个视频」/「留在此页微调」）
+            // 提交导出后的底部 5 秒非阻塞快捷切换浮条（「选下一个视频」/「留在此页微调」+ 自动清理源视频状态）
             EnqueuedQuickSwitchBanner(
                 visible = uiState.showQuickSwitchBanner,
                 activeQueueCount = activeQueueCount,
+                autoCleanSourceAfterExport = uiState.autoCleanSourceAfterExport,
+                onToggleAutoCleanSourceAfterExport = viewModel::setAutoCleanSourceAfterExport,
                 onPickNextVideo = {
                     exoPlayer.pause()
                     exoPlayer.stop()
@@ -1076,6 +1186,8 @@ fun MainScreen(
         ExportQueueBottomSheet(
             tasks = exportTasks,
             thermalState = thermalState,
+            autoCleanSourceAfterExport = uiState.autoCleanSourceAfterExport,
+            onToggleAutoCleanSourceAfterExport = viewModel::setAutoCleanSourceAfterExport,
             onResumeFromThermalPause = viewModel::resumeQueueFromThermalPause,
             onCancelRunningTask = viewModel::cancelExportTask,
             onRemoveQueuedTask = viewModel::removeQueuedExportTask,
@@ -1095,64 +1207,52 @@ fun MainScreen(
                 }
             },
             onCleanSourceVideos = { task ->
-                uiScope.launch {
-                    handleCleanSourceVideos(
-                        context = context,
-                        task = task,
-                        activeEditorUris = viewModel.uiState.value.segments.map { it.sourceUri }.toSet(),
-                        onShowToast = viewModel::showToastMessage,
-                        onLaunchAndroid11Trash = { taskId, deletableUris ->
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                // MediaStore.createTrashRequest 仅接受 MediaStore 权威 URI，提前过滤 SAF 文档 URI 避免整批报错
-                                val mediaStoreUris = deletableUris.filter { it.authority == MediaStore.AUTHORITY }
-                                val safSkipped = deletableUris.size - mediaStoreUris.size
-                                if (safSkipped > 0) {
-                                    viewModel.showToastMessage("已跳过 $safSkipped 个 SAF 来源文件（仅相册媒体库支持系统回收站）")
-                                }
-                                if (mediaStoreUris.isEmpty()) {
-                                    if (safSkipped == 0) {
-                                        viewModel.showToastMessage("当前文件来源不支持系统回收站，请到系统相册手动清理")
-                                    }
-                                } else {
-                                    val pendingIntent = runCatching {
-                                        MediaStore.createTrashRequest(context.contentResolver, mediaStoreUris, true)
-                                    }.getOrNull()
-                                    if (pendingIntent != null) {
-                                        pendingTrashTaskId = taskId
-                                        pendingTrashCount = mediaStoreUris.size
-                                        trashRequestLauncher.launch(
-                                            IntentSenderRequest.Builder(pendingIntent.intentSender).build()
-                                        )
-                                    } else {
-                                        viewModel.showToastMessage("无法唤起系统回收站，请到系统相册手动清理")
-                                    }
-                                }
-                            }
-                        },
-                        onRequestLegacyConfirm = { taskId, deletableUris ->
-                            legacyDeleteRequest = taskId to deletableUris
-                        }
-                    )
-                }
+                triggerBatchCleanSourceVideos(listOf(task), false)
+            },
+            onCleanAllCompletedSources = { completedTasks ->
+                triggerBatchCleanSourceVideos(completedTasks, false)
             },
             onDismiss = viewModel::closeExportQueueSheet
         )
     }
 
-    // 导出与隐私设置底部抽屉（SAF 独立导出目录 + 一键清痕 + 退出自动清痕）
+    // 导出与隐私设置底部抽屉（SAF 独立导出目录 + 一键清痕 + 退出自动清痕 + 导出后自动清理源视频）
     if (uiState.showSettingsSheet) {
         SettingsBottomSheet(
             customExportDisplayPath = uiState.customExportDisplayPath,
             privateCacheSizeBytes = uiState.privateCacheSizeBytes,
             isCleaningCache = uiState.isCleaningCache,
             autoCleanOnExit = uiState.autoCleanOnExit,
+            autoCleanSourceAfterExport = uiState.autoCleanSourceAfterExport,
             hdrToSdrEnabled = uiState.hdrToSdrEnabled,
             onPickCustomExportFolder = { openExportTreeLauncher.launch(null) },
             onResetDefaultExportFolder = viewModel::resetExportFolderToDefault,
             onCleanCachesAndRecords = viewModel::cleanAllCachesAndRecords,
             onToggleAutoCleanOnExit = viewModel::setAutoCleanOnExit,
+            onToggleAutoCleanSourceAfterExport = viewModel::setAutoCleanSourceAfterExport,
             onToggleHdrToSdr = viewModel::setHdrToSdrEnabled,
+            onViewLastCrashLog = viewModel::openLastCrashLogFromSettings,
             onDismiss = viewModel::closeSettingsSheet
+        )
+    }
+
+    // 崩溃日志展示与一键复制弹窗（下次启动自动检测或设置页随时查看）
+    uiState.crashLogDialogContent?.let { fullCrashLog ->
+        CrashReportDialog(
+            title = uiState.crashLogDialogTitle.ifBlank { "检测到上次意外闪退" },
+            fullLog = fullCrashLog,
+            onCopyFullLog = {
+                val copied = runCatching {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("LosslessVideoCutter Crash Log", fullCrashLog))
+                    cm != null
+                }.getOrDefault(false)
+                viewModel.showToastMessage(
+                    if (copied) "已复制完整崩溃日志到剪贴板" else "复制失败，请重试"
+                )
+            },
+            onClearLog = viewModel::clearCrashLog,
+            onDismiss = viewModel::dismissCrashLogDialog
         )
     }
 
@@ -1177,23 +1277,25 @@ fun MainScreen(
         )
     }
 
-    // 冷启动未完成剪辑草稿恢复弹窗
-    uiState.pendingDraft?.let { draft ->
-        DraftRecoveryDialog(
-            draft = draft,
-            onRestore = viewModel::restorePendingDraft,
-            onDiscard = viewModel::discardPendingDraft
-        )
+    // 冷启动未完成剪辑草稿恢复弹窗（若同时存在崩溃日志弹窗，优先展示崩溃日志，关闭后再弹出草稿恢复）
+    if (uiState.crashLogDialogContent == null) {
+        uiState.pendingDraft?.let { draft ->
+            DraftRecoveryDialog(
+                draft = draft,
+                onRestore = viewModel::restorePendingDraft,
+                onDiscard = viewModel::discardPendingDraft
+            )
+        }
     }
 
     // Android 10 及以下源视频删除二次确认弹窗
-    legacyDeleteRequest?.let { (taskId, deletableUris) ->
+    legacyDeleteRequest?.let { (taskIds, deletableUris) ->
         LegacyDeleteSourceConfirmDialog(
             fileCount = deletableUris.size,
             onConfirmDelete = {
                 legacyDeleteRequest = null
                 uiScope.launch {
-                    var deletedCount = 0
+                    val deletedUris = mutableSetOf<Uri>()
                     var needPermissionUri: Uri? = null
                     var remainingAfterNeed = emptyList<Uri>()
                     var recoverableIntentSender: android.content.IntentSender? = null
@@ -1203,7 +1305,7 @@ fun MainScreen(
                             val uri = deletableUris[idx]
                             try {
                                 if (context.contentResolver.delete(uri, null, null) > 0) {
-                                    deletedCount++
+                                    deletedUris.add(uri)
                                 }
                             } catch (se: SecurityException) {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && se is RecoverableSecurityException) {
@@ -1219,13 +1321,18 @@ fun MainScreen(
                     }
 
                     if (recoverableIntentSender != null && needPermissionUri != null) {
-                        pendingRecoverableDeleteQueue = Triple(taskId, needPermissionUri!!, remainingAfterNeed)
+                        if (deletedUris.isNotEmpty()) {
+                            exoPlayer.pause()
+                            viewModel.onSourceVideosCleaned(emptyList(), deletedUris)
+                        }
+                        pendingRecoverableDeleteQueue = Triple(taskIds, needPermissionUri!!, remainingAfterNeed)
                         legacyRecoverableDeleteLauncher.launch(
                             IntentSenderRequest.Builder(recoverableIntentSender!!).build()
                         )
-                    } else if (deletedCount > 0) {
-                        viewModel.markTaskSourcesCleaned(taskId)
-                        viewModel.showToastMessage("已删除 $deletedCount 个原视频")
+                    } else if (deletedUris.isNotEmpty()) {
+                        exoPlayer.pause()
+                        viewModel.onSourceVideosCleaned(taskIds, deletedUris)
+                        viewModel.showToastMessage("已将 ${deletedUris.size} 个源视频移入回收站")
                     } else {
                         viewModel.showToastMessage("未能删除原视频，请到系统相册手动清理")
                     }
@@ -1236,55 +1343,71 @@ fun MainScreen(
     }
 }
 
-private suspend fun handleCleanSourceVideos(
+private suspend fun handleCleanSourceVideosBatch(
     context: Context,
-    task: ExportTask,
-    activeEditorUris: Set<Uri>,
+    tasks: List<ExportTask>,
+    isAutoTrigger: Boolean,
     onShowToast: (String) -> Unit,
-    onLaunchAndroid11Trash: (String, List<Uri>) -> Unit,
-    onRequestLegacyConfirm: (String, List<Uri>) -> Unit
+    onLaunchAndroid11Trash: (List<String>, List<Uri>) -> Unit,
+    onRequestLegacyConfirm: (List<String>, List<Uri>) -> Unit
 ) {
-    val result = task.result
-    if (result == null) {
-        onShowToast("未找到导出成品记录，已取消清理")
+    val candidates = tasks.filter {
+        it.status == ExportTaskStatus.COMPLETED &&
+            !it.sourceCleaned &&
+            it.result != null &&
+            it.sourceUris.isNotEmpty()
+    }
+    if (candidates.isEmpty()) {
+        if (!isAutoTrigger) onShowToast("没有可清理的已完成任务源视频")
         return
     }
 
-    // 二次校验输出文件真实存在（size > 0，兼容 MediaStore 与自定义 SAF DocumentFile URI），防止成品缺失时误删原片
-    val outputValid = withContext(Dispatchers.IO) {
-        runCatching {
-            val fdSize = context.contentResolver.openFileDescriptor(result.outputUri, "r")?.use { it.statSize } ?: 0L
-            if (fdSize > 0L) {
-                true
-            } else {
-                val afdLen = context.contentResolver.openAssetFileDescriptor(result.outputUri, "r")?.use { it.length } ?: 0L
-                afdLen > 0L
-            }
-        }.getOrDefault(false)
+    // 导出结果完整性强校验（防误删）：逐个校验成品 Uri 真实存在且 size > 0（兼容 MediaStore 与 SAF）
+    val verifiedTasks = withContext(Dispatchers.IO) {
+        candidates.filter { task ->
+            val outUri = task.result?.outputUri ?: return@filter false
+            runCatching {
+                val fdSize = context.contentResolver.openFileDescriptor(outUri, "r")?.use { it.statSize } ?: 0L
+                if (fdSize > 0L) {
+                    true
+                } else {
+                    val afdLen = context.contentResolver.openAssetFileDescriptor(outUri, "r")?.use { it.length } ?: 0L
+                    afdLen > 0L
+                }
+            }.getOrDefault(false)
+        }
     }
-    if (!outputValid) {
-        onShowToast("导出成品文件不可用，为保护原片已取消清理")
+
+    if (verifiedTasks.isEmpty()) {
+        if (!isAutoTrigger) onShowToast("导出成品文件不可用，为保护原片已取消清理")
         return
     }
 
-    val protectedUris = ExportQueueManager.getProtectedSourceUrisExcluding(task.taskId) + activeEditorUris
-    val deletableUris = task.sourceUris.filterNot { it in protectedUris }
-    val skippedCount = task.sourceUris.size - deletableUris.size
+    // 跨任务防误删过滤：排除仍在 ExportQueueManager 中 QUEUED / RUNNING 的任务所占用的源视频
+    val activeProtectedUris = ExportQueueManager.getAllActiveProtectedSourceUris()
+    val allCandidateUris = verifiedTasks.flatMap { it.sourceUris }.distinct()
+    val deletableUris = allCandidateUris.filterNot { it in activeProtectedUris }
+    val skippedCount = allCandidateUris.size - deletableUris.size
 
-    if (skippedCount > 0) {
-        onShowToast("已跳过 $skippedCount 个仍在排队或编辑中的视频")
+    if (skippedCount > 0 && !isAutoTrigger) {
+        onShowToast("已跳过 $skippedCount 个仍在排队导出中的源视频")
     }
     if (deletableUris.isEmpty()) {
-        if (skippedCount == 0) {
+        if (!isAutoTrigger && skippedCount == 0) {
             onShowToast("没有可清理的源视频")
         }
         return
     }
 
+    val deletableSet = deletableUris.toSet()
+    val eligibleTaskIds = verifiedTasks
+        .filter { task -> task.sourceUris.all { it in deletableSet } }
+        .map { it.taskId }
+
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        onLaunchAndroid11Trash(task.taskId, deletableUris)
+        onLaunchAndroid11Trash(eligibleTaskIds, deletableUris)
     } else {
-        onRequestLegacyConfirm(task.taskId, deletableUris)
+        onRequestLegacyConfirm(eligibleTaskIds, deletableUris)
     }
 }
 

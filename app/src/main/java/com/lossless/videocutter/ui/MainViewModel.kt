@@ -27,8 +27,10 @@ import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.util.AppPreferences
+import com.lossless.videocutter.util.CrashLogger
 import com.lossless.videocutter.util.FormatUtils
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -82,11 +84,15 @@ data class MainUiState(
     val showSettingsSheet: Boolean = false,
     val customExportDisplayPath: String? = null,
     val autoCleanOnExit: Boolean = false,
+    val autoCleanSourceAfterExport: Boolean = false,
     val hdrToSdrEnabled: Boolean = false,
     val privateCacheSizeBytes: Long = 0L,
     val isCleaningCache: Boolean = false,
     val storagePrecheckAlert: StoragePrecheckResult? = null,
     val pendingDraft: ValidatedEditorDraft? = null,
+    val pendingAutoCleanTasks: List<ExportTask> = emptyList(),
+    val crashLogDialogTitle: String = "",
+    val crashLogDialogContent: String? = null,
     val recentAllCompletedHighlight: Boolean = false,
     val incompatibilityReports: List<VideoIncompatibilityReport> = emptyList(),
     val incompatibilityExtraNotes: List<String> = emptyList(),
@@ -207,16 +213,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var bannerAutoHideJob: Job? = null
     private var completedHighlightJob: Job? = null
     private var draftSaveJob: Job? = null
+    private val vmExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        CrashLogger.recordNonFatal("MainViewModelScope", throwable)
+    }
+    private val deferredAutoCleanTaskIds = linkedSetOf<String>()
+
+    @Volatile
+    private var isAppInForeground: Boolean = true
 
     private val zoomLevels = listOf(4f, 8f, 14f, 24f, 40f, 68f, 110f)
 
     init {
         val initApp = getApplication<Application>()
+        val unreadCrashLog = if (CrashLogger.hasUnreadCrashLog(initApp)) {
+            CrashLogger.readCrashLog(initApp)?.also {
+                CrashLogger.markCrashLogRead(initApp)
+            }
+        } else {
+            null
+        }
         _uiState.update {
             it.copy(
                 customExportDisplayPath = AppPreferences.getCustomExportDisplayPath(initApp),
                 autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(initApp),
-                hdrToSdrEnabled = AppPreferences.isHdrToSdrEnabled(initApp)
+                autoCleanSourceAfterExport = AppPreferences.isAutoCleanSourceAfterExportEnabled(initApp),
+                hdrToSdrEnabled = AppPreferences.isHdrToSdrEnabled(initApp),
+                crashLogDialogTitle = if (unreadCrashLog != null) "检测到上次意外闪退" else "",
+                crashLogDialogContent = unreadCrashLog
             )
         }
 
@@ -238,6 +261,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ?.result?.fallbackNotice
                     if (!notice.isNullOrBlank()) {
                         _uiState.update { it.copy(toastMessage = notice) }
+                    }
+
+                    // 导出完成后自动清理源视频：先纳入待清理集合；前台立即触发，后台暂存待 ON_RESUME 合并批量唤起
+                    if (AppPreferences.isAutoCleanSourceAfterExportEnabled(initApp)) {
+                        val newEligibleIds = completedTasks
+                            .filter {
+                                it.taskId in newlyCompletedIds &&
+                                    !it.sourceCleaned &&
+                                    it.result != null &&
+                                    it.result.outputSizeBytes > 0L &&
+                                    it.sourceUris.isNotEmpty()
+                            }
+                            .map { it.taskId }
+                        if (newEligibleIds.isNotEmpty()) {
+                            synchronized(deferredAutoCleanTaskIds) {
+                                deferredAutoCleanTaskIds.addAll(newEligibleIds)
+                            }
+                            if (isAppInForeground) {
+                                flushDeferredAutoCleanTasksIfReady()
+                            }
+                        }
                     }
                 }
 
@@ -566,8 +610,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_uiState.value.keyframesByUri.containsKey(uri) || keyframeJobs.containsKey(uri)) return
 
         val sessionSnapshot = currentProjectSessionId
-        val job = viewModelScope.launch {
+        val job = viewModelScope.launch(vmExceptionHandler) {
             try {
+                // 导入后延迟 300ms 让 ExoPlayer 优先完成首帧渲染，避免与硬件解码器通道争抢
+                delay(300L)
                 val keyframes = KeyframeIndexCache.getOrBuild(
                     context = getApplication(),
                     uri = uri,
@@ -581,6 +627,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         state
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                CrashLogger.recordNonFatal("KeyframeIndex", t)
             } finally {
                 keyframeJobs.remove(uri)
             }
@@ -1465,6 +1515,136 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         ExportQueueManager.markSourcesCleaned(taskId)
     }
 
+    /**
+     * 源视频确认移入回收站/删除成功后的联动处理：
+     * 1. 批量标记对应任务 sourceCleaned = true；
+     * 2. 若被清理的源视频仍在当前前台编辑器时间轴中，立即移除对应片段与源视频并同步更新/清理草稿，防止播放器读取已删文件报错或黑屏。
+     */
+    fun onSourceVideosCleaned(taskIds: Collection<String>, cleanedUris: Set<Uri>) {
+        ExportQueueManager.markTasksSourcesCleaned(taskIds)
+        synchronized(deferredAutoCleanTaskIds) {
+            deferredAutoCleanTaskIds.removeAll(taskIds.toSet())
+        }
+        if (cleanedUris.isEmpty()) return
+
+        val state = _uiState.value
+        val hasAffectedSource = state.videoSources.any { it.uri in cleanedUris } ||
+            state.segments.any { it.sourceUri in cleanedUris }
+        if (!hasAffectedSource) return
+
+        // 取消受影响源视频的缩略图与关键帧后台任务
+        cleanedUris.forEach { uri ->
+            thumbnailJobs.remove(uri)?.cancel()
+            keyframeJobs.remove(uri)?.cancel()
+        }
+
+        val remainingSources = state.videoSources.filterNot { it.uri in cleanedUris }
+        val remainingSegments = state.segments.filterNot { it.sourceUri in cleanedUris }
+
+        if (remainingSegments.isEmpty()) {
+            draftSaveJob?.cancel()
+            draftSaveJob = null
+            _uiState.update {
+                it.copy(
+                    videoSources = emptyList(),
+                    segments = emptyList(),
+                    selectedSegmentId = null,
+                    editedPositionMs = 0L,
+                    isPlaying = false,
+                    extraRotationDegrees = 0,
+                    thumbnailsByUri = emptyMap(),
+                    keyframesByUri = emptyMap(),
+                    coverSourceUri = null,
+                    coverKeyframeUs = null,
+                    coverPreviewBitmap = null,
+                    undoStack = emptyList(),
+                    redoStack = emptyList(),
+                    showSpecOutlierSheet = false
+                )
+            }
+            val app = getApplication<Application>()
+            viewModelScope.launch(Dispatchers.IO) {
+                EditorDraftStore.clearDraftSync(app)
+            }
+        } else {
+            val newSelectedId = state.selectedSegmentId
+                ?.takeIf { selId -> remainingSegments.any { it.id == selId } }
+                ?: remainingSegments.first().id
+            val newTotalDurMs = remainingSegments.sumOf { it.durationMs }
+            val newEditedPos = state.editedPositionMs.coerceIn(0L, newTotalDurMs)
+            val coverInvalidated = state.coverSourceUri != null && state.coverSourceUri in cleanedUris
+
+            _uiState.update {
+                it.copy(
+                    videoSources = remainingSources,
+                    segments = remainingSegments,
+                    selectedSegmentId = newSelectedId,
+                    editedPositionMs = newEditedPos,
+                    isPlaying = false,
+                    thumbnailsByUri = it.thumbnailsByUri - cleanedUris,
+                    keyframesByUri = it.keyframesByUri - cleanedUris,
+                    coverSourceUri = if (coverInvalidated) null else it.coverSourceUri,
+                    coverKeyframeUs = if (coverInvalidated) null else it.coverKeyframeUs,
+                    coverPreviewBitmap = if (coverInvalidated) null else it.coverPreviewBitmap,
+                    undoStack = emptyList(),
+                    redoStack = emptyList()
+                )
+            }
+            scheduleDraftSave()
+        }
+    }
+
+    /**
+     * 更新 App 前后台状态：切回前台（ON_RESUME）时自动汇总并触发后台已导完任务的合并清理请求。
+     */
+    fun setAppForegroundState(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        if (inForeground && AppPreferences.isAutoCleanSourceAfterExportEnabled(getApplication())) {
+            flushDeferredAutoCleanTasksIfReady()
+        }
+    }
+
+    fun consumePendingAutoCleanTasks() {
+        _uiState.update { it.copy(pendingAutoCleanTasks = emptyList()) }
+    }
+
+    private fun flushDeferredAutoCleanTasksIfReady() {
+        val currentTasks = ExportQueueManager.tasks.value
+        val activeProtectedUris = ExportQueueManager.getAllActiveProtectedSourceUris()
+
+        val readyTasks = synchronized(deferredAutoCleanTaskIds) {
+            if (deferredAutoCleanTaskIds.isEmpty()) return
+            val taskById = currentTasks.associateBy { it.taskId }
+            val ready = mutableListOf<ExportTask>()
+            val stillDeferred = linkedSetOf<String>()
+
+            for (id in deferredAutoCleanTaskIds) {
+                val task = taskById[id] ?: continue
+                if (task.status != ExportTaskStatus.COMPLETED || task.sourceCleaned) continue
+                val res = task.result ?: continue
+                if (res.outputSizeBytes <= 0L || task.sourceUris.isEmpty()) continue
+
+                val hasUnprotectedSource = task.sourceUris.any { it !in activeProtectedUris }
+                if (hasUnprotectedSource) {
+                    ready.add(task)
+                } else {
+                    // 该任务的源视频仍被其他 QUEUED/RUNNING 任务占用，继续顺延等那些任务导完后再一并清理
+                    stillDeferred.add(id)
+                }
+            }
+            deferredAutoCleanTaskIds.clear()
+            deferredAutoCleanTaskIds.addAll(stillDeferred)
+            ready
+        }
+
+        if (readyTasks.isNotEmpty()) {
+            _uiState.update { cur ->
+                val merged = (cur.pendingAutoCleanTasks + readyTasks).distinctBy { it.taskId }
+                cur.copy(pendingAutoCleanTasks = merged)
+            }
+        }
+    }
+
     fun showToastMessage(message: String) {
         _uiState.update { it.copy(toastMessage = message) }
     }
@@ -1475,7 +1655,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 showSettingsSheet = true,
                 customExportDisplayPath = AppPreferences.getCustomExportDisplayPath(app),
-                autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(app)
+                autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(app),
+                autoCleanSourceAfterExport = AppPreferences.isAutoCleanSourceAfterExportEnabled(app),
+                hdrToSdrEnabled = AppPreferences.isHdrToSdrEnabled(app)
             )
         }
         refreshPrivateCacheSize()
@@ -1518,6 +1700,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(autoCleanOnExit = enabled) }
     }
 
+    fun setAutoCleanSourceAfterExport(enabled: Boolean) {
+        AppPreferences.setAutoCleanSourceAfterExportEnabled(getApplication(), enabled)
+        _uiState.update {
+            it.copy(
+                autoCleanSourceAfterExport = enabled,
+                toastMessage = if (enabled) {
+                    "已开启：新视频导出校验无误后将自动询问移入回收站"
+                } else {
+                    "已关闭导出完成后自动清理源视频"
+                }
+            )
+        }
+    }
+
     fun setHdrToSdrEnabled(enabled: Boolean) {
         AppPreferences.setHdrToSdrEnabled(getApplication(), enabled)
         _uiState.update { it.copy(hdrToSdrEnabled = enabled) }
@@ -1529,6 +1725,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun cleanAllCachesAndRecords() {
         if (_uiState.value.isCleaningCache) return
+        // 取消尚未落盘的防抖草稿保存任务，防止清空 editor_draft.json 后立刻被回写
+        draftSaveJob?.cancel()
+        draftSaveJob = null
         viewModelScope.launch {
             _uiState.update { it.copy(isCleaningCache = true) }
             try {
@@ -1561,17 +1760,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 退出/切后台自动清痕：当开关开启且无活跃后台导出任务时，自动清理缩略图磁盘缓存与已完成任务记录。
+     * 退出/切后台自动清痕：当开关开启且无活跃后台导出任务时，使用应用级 IO 协程自动清理缩略图磁盘缓存、
+     * 非活跃临时文件与已完成任务记录（不随 ViewModel 销毁被取消）。
      */
     fun performAutoCleanOnExitIfEnabled() {
         val app = getApplication<Application>()
         if (!AppPreferences.isAutoCleanOnExitEnabled(app)) return
         if (ExportQueueManager.getActiveTaskIds().isNotEmpty()) return
+        ExportTempCleaner.launchAutoCleanInBackground(app)
+    }
 
-        viewModelScope.launch {
-            com.lossless.videocutter.engine.ThumbnailCacheManager.clearMemoryAndDiskCache(app)
-            ExportQueueManager.clearFinishedTasks()
-        }
+    override fun onCleared() {
+        performAutoCleanOnExitIfEnabled()
+        super.onCleared()
     }
 
     fun dismissQuickSwitchBanner() {
@@ -1605,6 +1806,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 incompatibilityReports = emptyList(),
                 incompatibilityExtraNotes = emptyList()
+            )
+        }
+    }
+
+    fun openLastCrashLogFromSettings() {
+        val log = CrashLogger.readCrashLog(getApplication())
+        if (log.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    showSettingsSheet = false,
+                    toastMessage = "当前暂无崩溃日志记录"
+                )
+            }
+        } else {
+            CrashLogger.markCrashLogRead(getApplication())
+            _uiState.update {
+                it.copy(
+                    showSettingsSheet = false,
+                    crashLogDialogTitle = "最近崩溃日志",
+                    crashLogDialogContent = log
+                )
+            }
+        }
+    }
+
+    fun dismissCrashLogDialog() {
+        _uiState.update {
+            it.copy(
+                crashLogDialogTitle = "",
+                crashLogDialogContent = null
+            )
+        }
+    }
+
+    fun clearCrashLog() {
+        CrashLogger.clearCrashLog(getApplication())
+        _uiState.update {
+            it.copy(
+                crashLogDialogTitle = "",
+                crashLogDialogContent = null,
+                toastMessage = "已清除崩溃日志"
             )
         }
     }
