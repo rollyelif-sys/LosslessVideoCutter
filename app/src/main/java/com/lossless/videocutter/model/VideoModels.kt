@@ -3,7 +3,7 @@ package com.lossless.videocutter.model
 import android.net.Uri
 
 /**
- * 单个源视频的完整元数据与编解码参数（用于多视频无损合并兼容性校验）。
+ * 单个源视频的完整元数据与编解码参数（用于双引擎自动路由与规格分组分析）。
  */
 data class VideoInfo(
     val uri: Uri,
@@ -24,6 +24,89 @@ data class VideoInfo(
 
     val effectiveHeight: Int
         get() = if (rotationDegrees == 90 || rotationDegrees == 270) width else height
+}
+
+/**
+ * 导出引擎路由模式：
+ * - [LOSSLESS_DIRECT]：所有片段视频编码、旋转后实际显示宽高及音频参数一致 → 100% 极速无损直拷；
+ * - [LOSSLESS_VIDEO_AUDIO_UNIFIED]：视频编码与旋转后显示宽高一致，仅音频不同 → 视频无损，音频自动统一；
+ * - [COMPATIBLE_TRANSCODE]：存在分辨率、横竖屏方向或视频编码不一致 → Media3 Transformer 后台硬件转码兼容合并。
+ */
+enum class ExportMode {
+    LOSSLESS_DIRECT,
+    LOSSLESS_VIDEO_AUDIO_UNIFIED,
+    COMPATIBLE_TRANSCODE
+}
+
+/**
+ * 用于规格分组分析的归一化视频规格键（已对齐 1088 vs 1080 宏块高度与旋转角度）。
+ */
+data class VideoSpecKey(
+    val videoMime: String,
+    val displayWidth: Int,
+    val displayHeight: Int,
+    val rotationDegrees: Int
+) {
+    val codecShortName: String
+        get() = when (videoMime.lowercase()) {
+            "video/avc" -> "H264"
+            "video/hevc" -> "H265"
+            "video/av01" -> "AV1"
+            "video/mp4v-es" -> "MPEG4"
+            "video/dolby-vision" -> "DV"
+            else -> videoMime.substringAfter('/').uppercase().ifBlank { "VIDEO" }
+        }
+
+    val resolutionTag: String
+        get() {
+            val shortSide = minOf(displayWidth, displayHeight)
+            return when {
+                shortSide >= 2100 -> "4K"
+                shortSide in 1400..1500 -> "2K"
+                shortSide in 1060..1100 -> "1080p"
+                shortSide in 700..740 -> "720p"
+                shortSide in 460..500 -> "480p"
+                else -> "${displayWidth}x${displayHeight}"
+            }
+        }
+
+    /** 用于拆分任务文件名的规格后缀，如 `_1080p_H264` */
+    val fileNameSuffix: String
+        get() = "_${resolutionTag}_${codecShortName}"
+
+    /** 面向用户的清晰规格描述，如 `1920×1080 · H264` */
+    val displayLabel: String
+        get() = "${displayWidth}×${displayHeight} · $codecShortName"
+}
+
+/**
+ * 同一视频规格下的片段分组（区分主力规格组与异类规格组）。
+ */
+data class SpecGroupItem(
+    val specKey: VideoSpecKey,
+    val segments: List<VideoSegment>,
+    val sourceNames: List<String>,
+    val totalDurationMs: Long,
+    val isPrimary: Boolean
+)
+
+/**
+ * 当前时间轴的实时规格分组分析结果。
+ */
+data class SpecAnalysisResult(
+    val groups: List<SpecGroupItem> = emptyList()
+) {
+    val primaryGroup: SpecGroupItem?
+        get() = groups.firstOrNull { it.isPrimary } ?: groups.firstOrNull()
+
+    val outlierGroups: List<SpecGroupItem>
+        get() = groups.filter { !it.isPrimary }
+
+    val hasOutliers: Boolean
+        get() = groups.size > 1
+
+    val outlierSegmentCount: Int
+        get() = outlierGroups.sumOf { it.segments.size }
 }
 
 /**
@@ -82,7 +165,9 @@ data class ExportResult(
     val outputSizeBytes: Long,
     val originalSizeBytes: Long,
     val segmentCount: Int,
-    val sourceVideoCount: Int = 1
+    val sourceVideoCount: Int = 1,
+    val exportMode: ExportMode = ExportMode.LOSSLESS_DIRECT,
+    val fallbackNotice: String? = null
 )
 
 enum class ExportTaskStatus {
@@ -102,10 +187,14 @@ data class ExportTask(
     val primaryVideoInfo: VideoInfo,
     val totalOriginalSizeBytes: Long,
     val segments: List<VideoSegment>,
+    val sourceUris: List<Uri> = emptyList(),
+    val sourceCleaned: Boolean = false,
+    val customFileSuffix: String? = null,
     val coverSourceUri: Uri?,
     val coverKeyframeUs: Long?,
     val estimatedDurationMs: Long,
     val estimatedSizeBytes: Long,
+    val exportMode: ExportMode = ExportMode.LOSSLESS_DIRECT,
     val status: ExportTaskStatus = ExportTaskStatus.QUEUED,
     val progress: Float = 0f,
     val currentSegment: Int = 1,
@@ -113,4 +202,29 @@ data class ExportTask(
     val result: ExportResult? = null,
     val errorMessage: String? = null,
     val createdAtMs: Long = System.currentTimeMillis()
+)
+
+/**
+ * 队列温控状态（保护后台硬件转码队列不因高温过热降频卡死）。
+ */
+sealed interface QueueThermalState {
+    data object Normal : QueueThermalState
+    data class CoolingDown(
+        val remainingSeconds: Int,
+        val temperatureCelsius: Float?
+    ) : QueueThermalState
+
+    data class OverheatPaused(
+        val temperatureCelsius: Float?
+    ) : QueueThermalState
+}
+
+/**
+ * 入队前存储空间双份预检结果。
+ */
+data class StoragePrecheckResult(
+    val passed: Boolean,
+    val requiredBytes: Long,
+    val availableBytes: Long,
+    val estimatedOutputBytes: Long
 )

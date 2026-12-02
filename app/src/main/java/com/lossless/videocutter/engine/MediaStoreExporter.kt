@@ -7,13 +7,16 @@ import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
-import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.documentfile.provider.DocumentFile
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportResult
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
+import com.lossless.videocutter.util.AppPreferences
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -40,8 +43,10 @@ object MediaStoreExporter {
         primaryVideoInfo: VideoInfo,
         totalOriginalSizeBytes: Long,
         segments: List<VideoSegment>,
+        customFileSuffix: String? = null,
         coverSourceUri: Uri? = null,
         coverKeyframeUs: Long? = null,
+        onModeResolved: (ExportMode) -> Unit = {},
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ): ExportResult = withContext(Dispatchers.IO) {
         val normalized = LosslessVideoTrimmer.normalizeSegments(segments)
@@ -49,23 +54,61 @@ object MediaStoreExporter {
             throw IllegalArgumentException("请先添加至少一个有效的保留片段")
         }
 
+        // 执行任务前轻量扫描任务快照中所有源视频，自动决定双引擎路由（无损直拷 vs 兼容硬件转码合并）
+        val (resolvedMode, sourceInfos) = VideoMetadataReader.scanSourcesForExport(context, normalized)
+        onModeResolved(resolvedMode)
+
         val sourceCount = normalized.map { it.sourceUri }.distinct().size
         val startClockMs = SystemClock.elapsedRealtime()
-        val outputFileName = buildOutputFileName(primaryVideoInfo.displayName, sourceCount)
+        val outputFileName = buildOutputFileName(
+            originalName = primaryVideoInfo.displayName,
+            sourceCount = sourceCount,
+            mode = resolvedMode,
+            customFileSuffix = customFileSuffix
+        )
         val displayPath = "Movies/$OUTPUT_SUBFOLDER/$outputFileName"
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        // 检查是否配置了自定义 SAF 独立导出目录（先校验权限与目录存在性，失效时自动回退系统公共 MediaStore）
+        val customTreeUri = AppPreferences.getCustomExportTreeUri(context)
+        var fallbackNotice: String? = null
+        if (customTreeUri != null) {
+            if (AppPreferences.isCustomExportTreeValid(context, customTreeUri)) {
+                return@withContext exportToCustomSafTree(
+                    context = context,
+                    treeUri = customTreeUri,
+                    taskId = taskId,
+                    totalOriginalSizeBytes = totalOriginalSizeBytes,
+                    sourceCount = sourceCount,
+                    segments = normalized,
+                    sourceInfos = sourceInfos,
+                    initialMode = resolvedMode,
+                    coverSourceUri = coverSourceUri,
+                    coverKeyframeUs = coverKeyframeUs,
+                    outputFileName = outputFileName,
+                    startClockMs = startClockMs,
+                    onModeResolved = onModeResolved,
+                    onProgress = onProgress
+                )
+            } else {
+                fallbackNotice = "自定义导出目录已失效，已自动回退保存至系统相册「Movies/$OUTPUT_SUBFOLDER」"
+            }
+        }
+
+        val mediaStoreResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             exportWithMediaStoreApi29Plus(
                 context = context,
                 taskId = taskId,
                 totalOriginalSizeBytes = totalOriginalSizeBytes,
                 sourceCount = sourceCount,
                 segments = normalized,
+                sourceInfos = sourceInfos,
+                initialMode = resolvedMode,
                 coverSourceUri = coverSourceUri,
                 coverKeyframeUs = coverKeyframeUs,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
                 startClockMs = startClockMs,
+                onModeResolved = onModeResolved,
                 onProgress = onProgress
             )
         } else {
@@ -74,13 +117,137 @@ object MediaStoreExporter {
                 totalOriginalSizeBytes = totalOriginalSizeBytes,
                 sourceCount = sourceCount,
                 segments = normalized,
+                sourceInfos = sourceInfos,
+                initialMode = resolvedMode,
                 coverSourceUri = coverSourceUri,
                 coverKeyframeUs = coverKeyframeUs,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
                 startClockMs = startClockMs,
+                onModeResolved = onModeResolved,
                 onProgress = onProgress
             )
+        }
+        return@withContext if (fallbackNotice != null) {
+            mediaStoreResult.copy(fallbackNotice = fallbackNotice)
+        } else {
+            mediaStoreResult
+        }
+    }
+
+    /**
+     * 导出至用户通过 SAF 选定的独立公共文件夹（与 App 沙盒彻底解绑，卸载 App 不丢成品）：
+     * - 导出引擎先写 `cacheDir/export_temp/export_<taskId>.mp4` 保证极速；
+     * - 完成后通过 `DocumentFile.createFile` + 4MB 大缓冲区流式拷贝至目标独立目录；
+     * - 拷贝完成或发生异常/取消时立即删除临时缓存文件，绝不在 App 私有目录残留成品。
+     */
+    private suspend fun exportToCustomSafTree(
+        context: Context,
+        treeUri: Uri,
+        taskId: String,
+        totalOriginalSizeBytes: Long,
+        sourceCount: Int,
+        segments: List<VideoSegment>,
+        sourceInfos: Map<Uri, VideoInfo>,
+        initialMode: ExportMode,
+        coverSourceUri: Uri?,
+        coverKeyframeUs: Long?,
+        outputFileName: String,
+        startClockMs: Long,
+        onModeResolved: (ExportMode) -> Unit,
+        onProgress: (Float, Int, Int) -> Unit
+    ): ExportResult {
+        val tempCacheFile = ExportTempCleaner.tempFileForTask(context, taskId)
+        var createdDocFile: DocumentFile? = null
+        var actualMode = initialMode
+
+        try {
+            if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
+
+            if (initialMode == ExportMode.COMPATIBLE_TRANSCODE) {
+                CompatibleVideoMerger.mergeWithHardwareTranscode(
+                    context = context,
+                    outputPath = tempCacheFile.absolutePath,
+                    segments = segments,
+                    sourceInfos = sourceInfos
+                ) { transcodeProgress, currentSeg, totalSeg ->
+                    onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
+                }
+            } else {
+                try {
+                    LosslessVideoTrimmer.trimAndConcat(
+                        context = context,
+                        outputPath = tempCacheFile.absolutePath,
+                        outputFd = null,
+                        rawSegments = segments,
+                        coverSourceUri = coverSourceUri,
+                        coverKeyframeUs = coverKeyframeUs
+                    ) { muxProgress, currentSeg, totalSeg ->
+                        onProgress((muxProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
+                    }
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    if (sourceCount <= 1) throw e
+                    actualMode = ExportMode.COMPATIBLE_TRANSCODE
+                    onModeResolved(actualMode)
+                    if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
+                    CompatibleVideoMerger.mergeWithHardwareTranscode(
+                        context = context,
+                        outputPath = tempCacheFile.absolutePath,
+                        segments = segments,
+                        sourceInfos = sourceInfos
+                    ) { transcodeProgress, currentSeg, totalSeg ->
+                        onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
+                    }
+                }
+            }
+
+            currentCoroutineContext().ensureActive()
+
+            val treeDoc = DocumentFile.fromTreeUri(context, treeUri)
+                ?: throw IOException("无法访问自定义导出文件夹，请重新选择导出位置")
+            val createName = outputFileName.removeSuffix(".mp4")
+            val docFile = treeDoc.createFile("video/mp4", createName)
+                ?: throw IOException("无法在自定义文件夹中创建视频文件，请检查目录权限与剩余空间")
+            createdDocFile = docFile
+
+            val stagedSize = tempCacheFile.length().coerceAtLeast(0L)
+            copyTempFileToMediaStore(
+                context = context,
+                tempFile = tempCacheFile,
+                outputUri = docFile.uri,
+                segmentCount = segments.size,
+                onProgress = onProgress
+            )
+
+            // 拷贝完成后立即删除私有临时中转文件
+            runCatching { tempCacheFile.delete() }
+
+            onProgress(1f, segments.size, segments.size)
+            val finalSize = queryActualStatSize(context, docFile.uri).takeIf { it > 0L } ?: stagedSize
+            val finalName = docFile.name?.takeIf { it.isNotBlank() } ?: outputFileName
+            val treeDisplayPath = AppPreferences.getCustomExportDisplayPath(context)
+                ?: AppPreferences.resolveTreeDisplayPath(context, treeUri)
+            val elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L)
+
+            return ExportResult(
+                outputUri = docFile.uri,
+                displayName = finalName,
+                displayPath = "$treeDisplayPath/$finalName",
+                elapsedMs = elapsedMs,
+                outputSizeBytes = finalSize,
+                originalSizeBytes = totalOriginalSizeBytes,
+                segmentCount = segments.size,
+                sourceVideoCount = sourceCount,
+                exportMode = actualMode
+            )
+        } catch (t: Throwable) {
+            runCatching { createdDocFile?.delete() }
+            throw t
+        } finally {
+            if (tempCacheFile.exists()) {
+                runCatching { tempCacheFile.delete() }
+            }
         }
     }
 
@@ -91,11 +258,14 @@ object MediaStoreExporter {
         totalOriginalSizeBytes: Long,
         sourceCount: Int,
         segments: List<VideoSegment>,
+        sourceInfos: Map<Uri, VideoInfo>,
+        initialMode: ExportMode,
         coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
         outputFileName: String,
         displayPath: String,
         startClockMs: Long,
+        onModeResolved: (ExportMode) -> Unit,
         onProgress: (Float, Int, Int) -> Unit
     ): ExportResult {
         val resolver = context.contentResolver
@@ -120,63 +290,90 @@ object MediaStoreExporter {
         val canStageInCache = usableCacheBytes > (estimatedOutputBytes * 1.2).toLong() &&
             (usableCacheBytes - estimatedOutputBytes) >= MIN_CACHE_HEADROOM_BYTES
 
-        val safeTaskTag = taskId.replace(Regex("[^a-zA-Z0-9_-]"), "")
-        val tempCacheFile = File(context.cacheDir, "lossless_mux_${safeTaskTag}.mp4")
+        val tempCacheFile = ExportTempCleaner.tempFileForTask(context, taskId)
+        var actualMode = initialMode
 
         try {
-            if (canStageInCache) {
-                // 高速路径：先直写内部 cacheDir（绕过 FUSE 随机 seek 开销），再用 4MB 大缓冲区一次性顺序流拷贝至 MediaStore
+            if (initialMode == ExportMode.COMPATIBLE_TRANSCODE) {
+                // 路径 B：异规格硬件转码合并（先写内部 cacheDir 独立临时文件，完成后 4MB 缓冲区顺序拷贝到 MediaStore）
                 if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
-
-                LosslessVideoTrimmer.trimAndConcat(
+                CompatibleVideoMerger.mergeWithHardwareTranscode(
                     context = context,
                     outputPath = tempCacheFile.absolutePath,
-                    outputFd = null,
-                    rawSegments = segments,
-                    coverSourceUri = coverSourceUri,
-                    coverKeyframeUs = coverKeyframeUs
-                ) { muxProgress, currentSeg, totalSeg ->
-                    onProgress((muxProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
+                    segments = segments,
+                    sourceInfos = sourceInfos
+                ) { transcodeProgress, currentSeg, totalSeg ->
+                    onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                 }
-
-                val tempLength = tempCacheFile.length().coerceAtLeast(1L)
-                resolver.openOutputStream(outputUri, "w")?.use { outStream ->
-                    FileInputStream(tempCacheFile).use { inStream ->
-                        val copyBuffer = ByteArray(STREAM_COPY_BUFFER_BYTES)
-                        var copiedBytes = 0L
-                        var lastCopyEmitMs = 0L
-                        while (true) {
-                            currentCoroutineContext().ensureActive()
-                            val read = inStream.read(copyBuffer)
-                            if (read <= 0) break
-                            outStream.write(copyBuffer, 0, read)
-                            copiedBytes += read
-                            val nowMs = SystemClock.elapsedRealtime()
-                            if (nowMs - lastCopyEmitMs >= 200L) {
-                                lastCopyEmitMs = nowMs
-                                val copyRatio = (copiedBytes.toFloat() / tempLength.toFloat()).coerceIn(0f, 1f)
-                                onProgress(0.90f + copyRatio * 0.09f, segments.size, segments.size)
-                            }
-                        }
-                        outStream.flush()
-                    }
-                } ?: throw IOException("无法打开目标相册输出流")
-
+                copyTempFileToMediaStore(
+                    context = context,
+                    tempFile = tempCacheFile,
+                    outputUri = outputUri,
+                    segmentCount = segments.size,
+                    onProgress = onProgress
+                )
                 runCatching { tempCacheFile.delete() }
             } else {
-                // 空间不足自动回退路径：直接写入目标 MediaStore FileDescriptor
-                resolver.openFileDescriptor(outputUri, "rw")?.use { pfd ->
-                    LosslessVideoTrimmer.trimAndConcat(
+                // 路径 A：极速无损直拷（若仅音频不同且流复制遇到异常，自动兜底到兼容硬件转码）
+                try {
+                    if (canStageInCache) {
+                        if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
+                        LosslessVideoTrimmer.trimAndConcat(
+                            context = context,
+                            outputPath = tempCacheFile.absolutePath,
+                            outputFd = null,
+                            rawSegments = segments,
+                            coverSourceUri = coverSourceUri,
+                            coverKeyframeUs = coverKeyframeUs
+                        ) { muxProgress, currentSeg, totalSeg ->
+                            onProgress((muxProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
+                        }
+                        copyTempFileToMediaStore(
+                            context = context,
+                            tempFile = tempCacheFile,
+                            outputUri = outputUri,
+                            segmentCount = segments.size,
+                            onProgress = onProgress
+                        )
+                        runCatching { tempCacheFile.delete() }
+                    } else {
+                        resolver.openFileDescriptor(outputUri, "rw")?.use { pfd ->
+                            LosslessVideoTrimmer.trimAndConcat(
+                                context = context,
+                                outputPath = null,
+                                outputFd = pfd.fileDescriptor,
+                                rawSegments = segments,
+                                coverSourceUri = coverSourceUri,
+                                coverKeyframeUs = coverKeyframeUs,
+                                onProgress = onProgress
+                            )
+                            runCatching { pfd.fileDescriptor.sync() }
+                        } ?: throw IOException("无法获取输出文件写入句柄")
+                    }
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    if (sourceCount <= 1) throw e
+                    // 多源无损直拷意外失败时自动无缝兜底到硬件转码合并
+                    actualMode = ExportMode.COMPATIBLE_TRANSCODE
+                    onModeResolved(actualMode)
+                    if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
+                    CompatibleVideoMerger.mergeWithHardwareTranscode(
                         context = context,
-                        outputPath = null,
-                        outputFd = pfd.fileDescriptor,
-                        rawSegments = segments,
-                        coverSourceUri = coverSourceUri,
-                        coverKeyframeUs = coverKeyframeUs,
+                        outputPath = tempCacheFile.absolutePath,
+                        segments = segments,
+                        sourceInfos = sourceInfos
+                    ) { transcodeProgress, currentSeg, totalSeg ->
+                        onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
+                    }
+                    copyTempFileToMediaStore(
+                        context = context,
+                        tempFile = tempCacheFile,
+                        outputUri = outputUri,
+                        segmentCount = segments.size,
                         onProgress = onProgress
                     )
-                    runCatching { pfd.fileDescriptor.sync() }
-                } ?: throw IOException("无法获取输出文件写入句柄")
+                    runCatching { tempCacheFile.delete() }
+                }
             }
 
             // 落盘关闭后显式更新 SIZE、DURATION、DATE_MODIFIED 与 IS_PENDING = 0
@@ -224,7 +421,8 @@ object MediaStoreExporter {
                 outputSizeBytes = finalSize,
                 originalSizeBytes = totalOriginalSizeBytes,
                 segmentCount = segments.size,
-                sourceVideoCount = sourceCount
+                sourceVideoCount = sourceCount,
+                exportMode = actualMode
             )
         } catch (t: Throwable) {
             runCatching { resolver.delete(outputUri, null, null) }
@@ -236,17 +434,51 @@ object MediaStoreExporter {
         }
     }
 
+    private suspend fun copyTempFileToMediaStore(
+        context: Context,
+        tempFile: File,
+        outputUri: Uri,
+        segmentCount: Int,
+        onProgress: (Float, Int, Int) -> Unit
+    ) {
+        val tempLength = tempFile.length().coerceAtLeast(1L)
+        context.contentResolver.openOutputStream(outputUri, "wt")?.use { outStream ->
+            FileInputStream(tempFile).use { inStream ->
+                val copyBuffer = ByteArray(STREAM_COPY_BUFFER_BYTES)
+                var copiedBytes = 0L
+                var lastCopyEmitMs = 0L
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = inStream.read(copyBuffer)
+                    if (read <= 0) break
+                    outStream.write(copyBuffer, 0, read)
+                    copiedBytes += read
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (nowMs - lastCopyEmitMs >= 200L) {
+                        lastCopyEmitMs = nowMs
+                        val copyRatio = (copiedBytes.toFloat() / tempLength.toFloat()).coerceIn(0f, 1f)
+                        onProgress(0.90f + copyRatio * 0.09f, segmentCount, segmentCount)
+                    }
+                }
+                outStream.flush()
+            }
+        } ?: throw IOException("无法打开目标相册输出流")
+    }
+
     @Suppress("DEPRECATION")
     private suspend fun exportLegacyApi26To28(
         context: Context,
         totalOriginalSizeBytes: Long,
         sourceCount: Int,
         segments: List<VideoSegment>,
+        sourceInfos: Map<Uri, VideoInfo>,
+        initialMode: ExportMode,
         coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
         outputFileName: String,
         displayPath: String,
         startClockMs: Long,
+        onModeResolved: (ExportMode) -> Unit,
         onProgress: (Float, Int, Int) -> Unit
     ): ExportResult {
         val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
@@ -255,17 +487,43 @@ object MediaStoreExporter {
             throw IOException("无法创建输出目录: ${outputDir.absolutePath}")
         }
         val outputFile = File(outputDir, outputFileName)
+        var actualMode = initialMode
 
         try {
-            LosslessVideoTrimmer.trimAndConcat(
-                context = context,
-                outputPath = outputFile.absolutePath,
-                outputFd = null,
-                rawSegments = segments,
-                coverSourceUri = coverSourceUri,
-                coverKeyframeUs = coverKeyframeUs,
-                onProgress = onProgress
-            )
+            if (initialMode == ExportMode.COMPATIBLE_TRANSCODE) {
+                CompatibleVideoMerger.mergeWithHardwareTranscode(
+                    context = context,
+                    outputPath = outputFile.absolutePath,
+                    segments = segments,
+                    sourceInfos = sourceInfos,
+                    onProgress = onProgress
+                )
+            } else {
+                try {
+                    LosslessVideoTrimmer.trimAndConcat(
+                        context = context,
+                        outputPath = outputFile.absolutePath,
+                        outputFd = null,
+                        rawSegments = segments,
+                        coverSourceUri = coverSourceUri,
+                        coverKeyframeUs = coverKeyframeUs,
+                        onProgress = onProgress
+                    )
+                } catch (e: Throwable) {
+                    if (e is CancellationException) throw e
+                    if (sourceCount <= 1) throw e
+                    actualMode = ExportMode.COMPATIBLE_TRANSCODE
+                    onModeResolved(actualMode)
+                    if (outputFile.exists()) runCatching { outputFile.delete() }
+                    CompatibleVideoMerger.mergeWithHardwareTranscode(
+                        context = context,
+                        outputPath = outputFile.absolutePath,
+                        segments = segments,
+                        sourceInfos = sourceInfos,
+                        onProgress = onProgress
+                    )
+                }
+            }
 
             val scannedUri = withTimeoutOrNull(3_000L) {
                 suspendCancellableCoroutine<Uri?> { cont ->
@@ -288,7 +546,8 @@ object MediaStoreExporter {
                 outputSizeBytes = outputFile.length(),
                 originalSizeBytes = totalOriginalSizeBytes,
                 segmentCount = segments.size,
-                sourceVideoCount = sourceCount
+                sourceVideoCount = sourceCount,
+                exportMode = actualMode
             )
         } catch (t: Throwable) {
             runCatching { if (outputFile.exists()) outputFile.delete() }
@@ -296,16 +555,29 @@ object MediaStoreExporter {
         }
     }
 
-    private fun buildOutputFileName(originalName: String, sourceCount: Int): String {
+    private fun buildOutputFileName(
+        originalName: String,
+        sourceCount: Int,
+        mode: ExportMode,
+        customFileSuffix: String? = null
+    ): String {
         val baseName = originalName
             .substringBeforeLast('.')
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .trim()
             .ifEmpty { "视频" }
             .take(36)
-        val tag = if (sourceCount > 1) "合并${sourceCount}段" else "无损剪辑"
+        val tag = when {
+            mode == ExportMode.COMPATIBLE_TRANSCODE -> "兼容合并${sourceCount}段"
+            sourceCount > 1 -> "合并${sourceCount}段"
+            else -> "无损剪辑"
+        }
+        val cleanSuffix = customFileSuffix
+            ?.replace(Regex("[\\\\/:*?\"<>|\\s]"), "")
+            ?.take(24)
+            .orEmpty()
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        return "${baseName}_${tag}_${timestamp}.mp4"
+        return "${baseName}_${tag}${cleanSuffix}_${timestamp}.mp4"
     }
 
     private fun queryActualStatSize(context: Context, uri: Uri): Long {

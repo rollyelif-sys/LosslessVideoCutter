@@ -7,10 +7,17 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.lossless.videocutter.model.CompatibilityItemRow
+import com.lossless.videocutter.model.ExportMode
+import com.lossless.videocutter.model.SpecAnalysisResult
+import com.lossless.videocutter.model.SpecGroupItem
 import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.model.VideoInfo
+import com.lossless.videocutter.model.VideoSegment
+import com.lossless.videocutter.model.VideoSpecKey
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.max
 
 data class CompatibilityCheckResult(
     val compatible: Boolean,
@@ -264,5 +271,167 @@ object VideoMetadataReader {
                 rows = rows
             )
         )
+    }
+
+    /**
+     * 评估当前片段集合适用的导出引擎模式（绝不阻断导入）：
+     * - 仅单源视频或所有源视频的视频编码、旋转后实际显示宽高（兼容 1088 vs 1080 宏块对齐）及旋转角度一致：
+     *   - 若音频参数也一致 → [ExportMode.LOSSLESS_DIRECT]
+     *   - 若仅音频参数不同或部分无音轨 → [ExportMode.LOSSLESS_VIDEO_AUDIO_UNIFIED]
+     * - 若任意片段视频编码、显示宽高或横竖屏/旋转方向不一致 → [ExportMode.COMPATIBLE_TRANSCODE]
+     */
+    fun evaluateExportMode(
+        sources: List<VideoInfo>,
+        segments: List<VideoSegment>
+    ): ExportMode {
+        if (segments.isEmpty()) return ExportMode.LOSSLESS_DIRECT
+        val activeUris = segments.map { it.sourceUri }.distinct()
+        if (activeUris.size <= 1) return ExportMode.LOSSLESS_DIRECT
+
+        val sourceByUri = sources.associateBy { it.uri }
+        val activeInfos = activeUris.mapNotNull { sourceByUri[it] }
+        if (activeInfos.size <= 1) return ExportMode.LOSSLESS_DIRECT
+
+        return evaluateExportModeForInfos(activeInfos)
+    }
+
+    fun evaluateExportModeForInfos(activeInfos: List<VideoInfo>): ExportMode {
+        if (activeInfos.size <= 1) return ExportMode.LOSSLESS_DIRECT
+        val base = activeInfos.first()
+        var hasAudioMismatch = false
+
+        for (i in 1 until activeInfos.size) {
+            val cand = activeInfos[i]
+            val videoMimeMatch = !base.videoMime.isNullOrBlank() && base.videoMime == cand.videoMime
+            val rotationMatch = normalizeRotation(base.rotationDegrees) == normalizeRotation(cand.rotationDegrees)
+            val widthMatch = isDimensionMatch(base.effectiveWidth, cand.effectiveWidth)
+            val heightMatch = isDimensionMatch(base.effectiveHeight, cand.effectiveHeight)
+
+            if (!videoMimeMatch || !rotationMatch || !widthMatch || !heightMatch) {
+                return ExportMode.COMPATIBLE_TRANSCODE
+            }
+
+            val baseHasAudio = !base.audioMime.isNullOrBlank()
+            val candHasAudio = !cand.audioMime.isNullOrBlank()
+            val audioSame = base.audioMime.orEmpty() == cand.audioMime.orEmpty() &&
+                (!baseHasAudio || !candHasAudio ||
+                    (base.audioSampleRate == cand.audioSampleRate &&
+                        base.audioChannelCount == cand.audioChannelCount))
+            if (!audioSame) {
+                hasAudioMismatch = true
+            }
+        }
+
+        return if (hasAudioMismatch) {
+            ExportMode.LOSSLESS_VIDEO_AUDIO_UNIFIED
+        } else {
+            ExportMode.LOSSLESS_DIRECT
+        }
+    }
+
+    /**
+     * 导出队列执行前轻量扫描任务快照中所有源视频，返回各源元数据与精确双引擎路由模式。
+     */
+    suspend fun scanSourcesForExport(
+        context: Context,
+        segments: List<VideoSegment>
+    ): Pair<ExportMode, Map<Uri, VideoInfo>> = withContext(Dispatchers.IO) {
+        val uniqueUris = segments.map { it.sourceUri }.distinct()
+        val infoMap = LinkedHashMap<Uri, VideoInfo>(uniqueUris.size)
+        for (uri in uniqueUris) {
+            val info = read(context, uri)
+            infoMap[uri] = info
+        }
+        val mode = evaluateExportModeForInfos(infoMap.values.toList())
+        mode to infoMap
+    }
+
+    private fun normalizeRotation(deg: Int): Int {
+        val mod = deg % 360
+        return if (mod < 0) mod + 360 else mod
+    }
+
+    private fun isDimensionMatch(a: Int, b: Int): Boolean {
+        if (a == b) return true
+        if (a <= 0 || b <= 0) return false
+        return abs(a - b) <= 8 && max(a, b) % 16 == 0
+    }
+
+    /**
+     * 实时按 (videoMime, rotatedDisplayWidth, rotatedDisplayHeight, rotationDegrees) 对当前时间轴所有片段分组：
+     * - 沿用裁切区域与 1088 vs 1080 宏块对齐归一化，避免同规格 1080p 被拆成两组；
+     * - 主力规格组按总时长降序（时长相同按片段数降序）自动选出，其余为异类规格组。
+     */
+    fun analyzeSpecGroups(
+        sources: List<VideoInfo>,
+        segments: List<VideoSegment>
+    ): SpecAnalysisResult {
+        if (segments.isEmpty()) return SpecAnalysisResult(emptyList())
+        val sourceMap = sources.associateBy { it.uri }
+
+        // 使用有序分组列表并按宏块兼容规则合并近似宽高（如 1088 -> 1080）
+        val bucketKeys = mutableListOf<VideoSpecKey>()
+        val bucketSegments = mutableListOf<MutableList<VideoSegment>>()
+
+        for (seg in segments) {
+            val info = sourceMap[seg.sourceUri]
+            val mime = info?.videoMime?.ifBlank { "video/unknown" } ?: "video/unknown"
+            val w = info?.effectiveWidth?.coerceAtLeast(0) ?: 0
+            val h = info?.effectiveHeight?.coerceAtLeast(0) ?: 0
+            val rot = normalizeRotation(info?.rotationDegrees ?: 0)
+
+            val matchIdx = bucketKeys.indexOfFirst { key ->
+                key.videoMime == mime &&
+                    key.rotationDegrees == rot &&
+                    isDimensionMatch(key.displayWidth, w) &&
+                    isDimensionMatch(key.displayHeight, h)
+            }
+
+            if (matchIdx >= 0) {
+                bucketSegments[matchIdx].add(seg)
+                // 若当前片段为标准非宏块填充高度（如 1080 而非 1088），用更标准的宽高更新组代表
+                val existing = bucketKeys[matchIdx]
+                if (h > 0 && existing.displayHeight > h && existing.displayHeight % 16 == 0) {
+                    bucketKeys[matchIdx] = existing.copy(displayHeight = h)
+                }
+                if (w > 0 && existing.displayWidth > w && existing.displayWidth % 16 == 0) {
+                    bucketKeys[matchIdx] = existing.copy(displayWidth = w)
+                }
+            } else {
+                bucketKeys.add(VideoSpecKey(mime, w, h, rot))
+                bucketSegments.add(mutableListOf(seg))
+            }
+        }
+
+        if (bucketKeys.isEmpty()) return SpecAnalysisResult(emptyList())
+
+        val rawGroups = bucketKeys.indices.map { idx ->
+            val segs = bucketSegments[idx].toList()
+            val totalDur = segs.sumOf { it.durationMs }
+            val names = segs.map { it.sourceName }.distinct()
+            Triple(bucketKeys[idx], segs, Pair(names, totalDur))
+        }
+
+        // 选出主力规格组：总时长最多优先，其次片段数最多
+        val primaryIdx = rawGroups.indices.maxWithOrNull(
+            compareBy<Int> { rawGroups[it].third.second }
+                .thenBy { rawGroups[it].second.size }
+        ) ?: 0
+
+        val sortedGroups = rawGroups.mapIndexed { idx, (key, segs, meta) ->
+            SpecGroupItem(
+                specKey = key,
+                segments = segs,
+                sourceNames = meta.first,
+                totalDurationMs = meta.second,
+                isPrimary = idx == primaryIdx
+            )
+        }.sortedWith(
+            compareByDescending<SpecGroupItem> { it.isPrimary }
+                .thenByDescending { it.totalDurationMs }
+                .thenByDescending { it.segments.size }
+        )
+
+        return SpecAnalysisResult(groups = sortedGroups)
     }
 }

@@ -2,12 +2,15 @@ package com.lossless.videocutter.engine
 
 import android.content.Context
 import android.net.Uri
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
+import com.lossless.videocutter.model.QueueThermalState
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.service.ExportForegroundService
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -18,21 +21,28 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 /**
  * 全局单例非阻塞导出任务队列管理器：
- * - 接收提交时刻的深拷贝不可变快照，与前台编辑器及 ExoPlayer 完全解耦；
- * - 内部采用 FIFO 单任务串行消费（同一时刻仅执行 1 个导出任务，避免磁盘随机 I/O 争抢）；
- * - 支持取消运行中任务（自动清理残余临时缓存与 IS_PENDING 条目）、移出排队任务、清空已完成记录。
+ * - 接收提交时刻的深拷贝不可变快照（含去重 sourceUris 与规格后缀），与前台编辑器彻底解耦；
+ * - FIFO 单任务串行消费，自动路由无损直拷与兼容硬件转码；
+ * - 内置设备温控保护：任务间检测热状态，SEVERE 自动冷却等待（每 15s 复检、最长 60s），CRITICAL 高温暂停，支持手动「立即继续」覆盖。
  */
 object ExportQueueManager {
+
+    private const val THERMAL_POLL_INTERVAL_MS = 15_000L
+    private const val THERMAL_MAX_COOLDOWN_SEC = 60
 
     private val queueScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val queueLock = Any()
 
     private val _tasks = MutableStateFlow<List<ExportTask>>(emptyList())
     val tasks: StateFlow<List<ExportTask>> = _tasks.asStateFlow()
+
+    private val _thermalState = MutableStateFlow<QueueThermalState>(QueueThermalState.Normal)
+    val thermalState: StateFlow<QueueThermalState> = _thermalState.asStateFlow()
 
     @Volatile
     private var consumerJob: Job? = null
@@ -43,6 +53,9 @@ object ExportQueueManager {
     @Volatile
     private var currentRunningJob: Job? = null
 
+    @Volatile
+    private var thermalResumeSignal: CompletableDeferred<Unit>? = null
+
     /**
      * 将当前剪辑工程快照提交至后台导出队列并立即返回。
      */
@@ -52,22 +65,26 @@ object ExportQueueManager {
         totalOriginalSizeBytes: Long,
         segments: List<VideoSegment>,
         coverSourceUri: Uri?,
-        coverKeyframeUs: Long?
+        coverKeyframeUs: Long?,
+        exportMode: ExportMode = ExportMode.LOSSLESS_DIRECT,
+        customFileSuffix: String? = null,
+        customTitlePrefix: String? = null
     ): ExportTask {
         val appContext = context.applicationContext
         val snapshotPrimary = primaryVideoInfo.copy()
         val snapshotSegments = segments.map { it.copy() }
         val normalized = LosslessVideoTrimmer.normalizeSegments(snapshotSegments)
         val totalSegCount = normalized.size.coerceAtLeast(1)
-        val sourceCount = snapshotSegments.map { it.sourceUri }.distinct().size
+        val distinctSourceUris = snapshotSegments.map { it.sourceUri }.distinct()
+        val sourceCount = distinctSourceUris.size
         val estimatedDurationMs = snapshotSegments.sumOf { it.durationMs }
         val estimatedSizeBytes = snapshotSegments.sumOf { it.estimatedBytes }
 
         val taskId = UUID.randomUUID().toString().replace("-", "").take(10)
-        val title = if (sourceCount > 1) {
-            "合并${sourceCount}个源 · ${snapshotPrimary.displayName}"
-        } else {
-            snapshotPrimary.displayName
+        val title = when {
+            !customTitlePrefix.isNullOrBlank() -> "$customTitlePrefix · ${snapshotPrimary.displayName}"
+            sourceCount > 1 -> "合并${sourceCount}个源 · ${snapshotPrimary.displayName}"
+            else -> snapshotPrimary.displayName
         }
 
         val newTask = ExportTask(
@@ -76,10 +93,14 @@ object ExportQueueManager {
             primaryVideoInfo = snapshotPrimary,
             totalOriginalSizeBytes = totalOriginalSizeBytes,
             segments = snapshotSegments,
+            sourceUris = distinctSourceUris,
+            sourceCleaned = false,
+            customFileSuffix = customFileSuffix,
             coverSourceUri = coverSourceUri,
             coverKeyframeUs = coverKeyframeUs,
             estimatedDurationMs = estimatedDurationMs,
             estimatedSizeBytes = estimatedSizeBytes,
+            exportMode = exportMode,
             status = ExportTaskStatus.QUEUED,
             progress = 0f,
             currentSegment = 1,
@@ -99,6 +120,69 @@ object ExportQueueManager {
     }
 
     /**
+     * 获取当前仍活跃（QUEUED / RUNNING）的任务 ID 集合，供冷启动孤儿临时文件清理保护使用。
+     */
+    fun getActiveTaskIds(): Set<String> {
+        return _tasks.value
+            .filter { it.status == ExportTaskStatus.RUNNING || it.status == ExportTaskStatus.QUEUED }
+            .map { it.taskId }
+            .toSet()
+    }
+
+    /**
+     * 累加当前队列中所有未完成任务的预计输出占用体积（用于入队前存储空间双份预检）。
+     */
+    fun getActivePendingEstimatedBytes(): Long {
+        return _tasks.value
+            .filter { it.status == ExportTaskStatus.RUNNING || it.status == ExportTaskStatus.QUEUED }
+            .sumOf { it.estimatedSizeBytes.coerceAtLeast(0L) }
+    }
+
+    /**
+     * 判断当前队列中是否存在未完成的兼容硬件转码任务。
+     */
+    fun hasActiveTranscodeTasks(): Boolean {
+        return _tasks.value.any {
+            (it.status == ExportTaskStatus.RUNNING || it.status == ExportTaskStatus.QUEUED) &&
+                it.exportMode == ExportMode.COMPATIBLE_TRANSCODE
+        }
+    }
+
+    /**
+     * 获取除指定任务外，其他仍在 QUEUED / RUNNING 的任务所引用的源 Uri 集合（跨任务防误删保护）。
+     */
+    fun getProtectedSourceUrisExcluding(taskId: String): Set<Uri> {
+        return _tasks.value
+            .asSequence()
+            .filter {
+                it.taskId != taskId &&
+                    (it.status == ExportTaskStatus.RUNNING || it.status == ExportTaskStatus.QUEUED)
+            }
+            .flatMap { it.sourceUris.asSequence() }
+            .toSet()
+    }
+
+    /**
+     * 标记指定任务的源视频已成功移入回收站/清理。
+     */
+    fun markSourcesCleaned(taskId: String) {
+        updateTaskById(taskId) { item ->
+            item.copy(sourceCleaned = true)
+        }
+    }
+
+    /**
+     * 用户在任务抽屉点击「立即继续」时，手动覆盖温控冷却或高温暂停，立刻恢复队列消费。
+     */
+    fun resumeFromThermalPause() {
+        synchronized(queueLock) {
+            thermalResumeSignal?.complete(Unit)
+            thermalResumeSignal = null
+        }
+        _thermalState.value = QueueThermalState.Normal
+    }
+
+    /**
      * 取消指定任务（若正在运行则立即中断协程并清理残余缓存；若仍在排队则直接移出）。
      */
     fun cancelTask(taskId: String) {
@@ -108,6 +192,10 @@ object ExportQueueManager {
             } else {
                 _tasks.update { list ->
                     list.filterNot { it.taskId == taskId && it.status == ExportTaskStatus.QUEUED }
+                }
+                if (!hasQueuedTasks()) {
+                    thermalResumeSignal?.complete(Unit)
+                    thermalResumeSignal = null
                 }
             }
         }
@@ -129,6 +217,10 @@ object ExportQueueManager {
         synchronized(queueLock) {
             _tasks.update { list ->
                 list.filterNot { it.taskId == taskId && it.status == ExportTaskStatus.QUEUED }
+            }
+            if (!hasQueuedTasks()) {
+                thermalResumeSignal?.complete(Unit)
+                thermalResumeSignal = null
             }
         }
     }
@@ -154,7 +246,14 @@ object ExportQueueManager {
     }
 
     private suspend fun processQueueLoop(appContext: Context) {
+        var executedAnyTaskInSession = false
+
         while (true) {
+            // 若刚完成一个任务且还有后续排队任务，先进行温控检测与冷却保护
+            if (executedAnyTaskInSession && hasQueuedTasks()) {
+                waitForThermalSafetyIfNeeded(appContext)
+            }
+
             var selectedTask: ExportTask? = null
             var selectedJob: Job? = null
 
@@ -164,6 +263,7 @@ object ExportQueueManager {
                     currentRunningTaskId = null
                     currentRunningJob = null
                     consumerJob = null
+                    _thermalState.value = QueueThermalState.Normal
                     return
                 }
                 currentRunningTaskId = candidate.taskId
@@ -177,7 +277,6 @@ object ExportQueueManager {
                     }
                 }
 
-                // 在同一把锁内创建 LAZY 子 Job 并绑定 currentRunningJob，消除刚切换状态瞬间点取消的竞态窗口
                 val lazyJob = queueScope.launch(start = CoroutineStart.LAZY) {
                     try {
                         val result = MediaStoreExporter.exportToGallery(
@@ -186,8 +285,14 @@ object ExportQueueManager {
                             primaryVideoInfo = candidate.primaryVideoInfo,
                             totalOriginalSizeBytes = candidate.totalOriginalSizeBytes,
                             segments = candidate.segments,
+                            customFileSuffix = candidate.customFileSuffix,
                             coverSourceUri = candidate.coverSourceUri,
-                            coverKeyframeUs = candidate.coverKeyframeUs
+                            coverKeyframeUs = candidate.coverKeyframeUs,
+                            onModeResolved = { resolvedMode ->
+                                updateTaskById(candidate.taskId) { item ->
+                                    item.copy(exportMode = resolvedMode)
+                                }
+                            }
                         ) { progress, currentSeg, totalSeg ->
                             updateTaskById(candidate.taskId) { item ->
                                 item.copy(
@@ -219,7 +324,7 @@ object ExportQueueManager {
                         updateTaskById(candidate.taskId) { item ->
                             item.copy(
                                 status = ExportTaskStatus.FAILED,
-                                errorMessage = e.localizedMessage ?: "无损导出失败，请检查视频格式与剩余存储空间"
+                                errorMessage = e.localizedMessage ?: "导出失败，请检查视频格式与剩余存储空间"
                             )
                         }
                     }
@@ -232,9 +337,9 @@ object ExportQueueManager {
 
             val taskToRun = selectedTask ?: return
             val jobToRun = selectedJob ?: return
+            executedAnyTaskInSession = true
 
             if (!jobToRun.start()) {
-                // 若在锁释放至 start() 之前已被外部取消，确保状态置为 CANCELLED
                 updateTaskById(taskToRun.taskId) { item ->
                     if (item.status == ExportTaskStatus.RUNNING) {
                         item.copy(status = ExportTaskStatus.CANCELLED, errorMessage = "已取消导出")
@@ -252,6 +357,69 @@ object ExportQueueManager {
                     currentRunningJob = null
                 }
             }
+        }
+    }
+
+    private fun hasQueuedTasks(): Boolean {
+        return _tasks.value.any { it.status == ExportTaskStatus.QUEUED }
+    }
+
+    private suspend fun waitForThermalSafetyIfNeeded(appContext: Context) {
+        var severeElapsedSec = 0
+
+        while (hasQueuedTasks()) {
+            val snap = DeviceHealthMonitor.readThermalSnapshot(appContext)
+            when (snap.level) {
+                DeviceHealthMonitor.ThermalLevel.NORMAL -> {
+                    _thermalState.value = QueueThermalState.Normal
+                    return
+                }
+                DeviceHealthMonitor.ThermalLevel.CRITICAL -> {
+                    // 严重高温（CRITICAL / >= 47°C）：暂停后续排队任务，每 15s 复检或等待用户手动「立即继续」
+                    severeElapsedSec = 0
+                    val signal = createOrReplaceThermalSignal()
+                    _thermalState.value = QueueThermalState.OverheatPaused(snap.batteryTempCelsius)
+                    val manuallyResumed = withTimeoutOrNull(THERMAL_POLL_INTERVAL_MS) {
+                        signal.await()
+                        true
+                    } ?: false
+                    if (manuallyResumed) {
+                        _thermalState.value = QueueThermalState.Normal
+                        return
+                    }
+                }
+                DeviceHealthMonitor.ThermalLevel.SEVERE -> {
+                    // 偏高温度（SEVERE / >= 44°C）：每 15s 复检，温度回落或最长冷却 60 秒后自动继续
+                    if (severeElapsedSec >= THERMAL_MAX_COOLDOWN_SEC) {
+                        _thermalState.value = QueueThermalState.Normal
+                        return
+                    }
+                    val remainingSec = (THERMAL_MAX_COOLDOWN_SEC - severeElapsedSec).coerceAtLeast(1)
+                    val signal = createOrReplaceThermalSignal()
+                    _thermalState.value = QueueThermalState.CoolingDown(
+                        remainingSeconds = remainingSec,
+                        temperatureCelsius = snap.batteryTempCelsius
+                    )
+                    val waitMs = minOf(THERMAL_POLL_INTERVAL_MS, remainingSec * 1000L)
+                    val manuallyResumed = withTimeoutOrNull(waitMs) {
+                        signal.await()
+                        true
+                    } ?: false
+                    if (manuallyResumed) {
+                        _thermalState.value = QueueThermalState.Normal
+                        return
+                    }
+                    severeElapsedSec += (waitMs / 1000L).toInt()
+                }
+            }
+        }
+
+        _thermalState.value = QueueThermalState.Normal
+    }
+
+    private fun createOrReplaceThermalSignal(): CompletableDeferred<Unit> {
+        return synchronized(queueLock) {
+            CompletableDeferred<Unit>().also { thermalResumeSignal = it }
         }
     }
 

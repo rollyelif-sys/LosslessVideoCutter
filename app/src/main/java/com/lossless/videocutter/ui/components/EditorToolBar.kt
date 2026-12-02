@@ -24,11 +24,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.util.FormatUtils
 
 @Composable
 fun EditorToolBar(
     hasVideo: Boolean,
+    exportMode: ExportMode,
     segmentCount: Int,
     editedDurationMs: Long,
     deletedDurationMs: Long,
@@ -234,10 +236,15 @@ fun EditorToolBar(
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
-                val coverTag = if (hasCover) " + 封面" else ""
+                val coverTag = if (hasCover && exportMode != ExportMode.COMPATIBLE_TRANSCODE) " + 封面" else ""
                 val suffix = if (hasVideo && segmentCount > 0) "（合并 $segmentCount 段$coverTag）" else ""
+                val actionTitle = if (exportMode == ExportMode.COMPATIBLE_TRANSCODE) {
+                    "开始兼容合并导出"
+                } else {
+                    "开始无损导出"
+                }
                 Text(
-                    text = "开始无损导出$suffix",
+                    text = "$actionTitle$suffix",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )

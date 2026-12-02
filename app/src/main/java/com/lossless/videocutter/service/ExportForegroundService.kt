@@ -16,14 +16,18 @@ import androidx.core.app.NotificationCompat
 import com.lossless.videocutter.MainActivity
 import com.lossless.videocutter.R
 import com.lossless.videocutter.engine.ExportQueueManager
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
+import com.lossless.videocutter.model.QueueThermalState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
@@ -39,6 +43,7 @@ class ExportForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotifyClockMs: Long = 0L
     private var lastRunningTaskId: String? = null
+    private var lastThermalState: QueueThermalState = QueueThermalState.Normal
     private var sawActiveWork: Boolean = false
     private var baselineFinishedIds: Set<String> = emptySet()
 
@@ -60,7 +65,11 @@ class ExportForegroundService : Service() {
         val queuedCount = snapshot.count { it.status == ExportTaskStatus.QUEUED }
 
         // 必须在 startForegroundService 后立即调用 startForeground，避免 Android 12+/14+ 超时异常
-        val initialNotification = buildProgressNotification(running, queuedCount)
+        val initialNotification = buildProgressNotification(
+            runningTask = running,
+            queuedCount = queuedCount,
+            thermalState = ExportQueueManager.thermalState.value
+        )
         promoteToForeground(initialNotification)
 
         if (running == null && queuedCount == 0) {
@@ -85,7 +94,10 @@ class ExportForegroundService : Service() {
             .toSet()
 
         observeJob = serviceScope.launch {
-            ExportQueueManager.tasks.collect { list ->
+            combine(
+                ExportQueueManager.tasks,
+                ExportQueueManager.thermalState
+            ) { list, thermal -> list to thermal }.collect { (list, thermal) ->
                 val runningTask = list.firstOrNull { it.status == ExportTaskStatus.RUNNING }
                 val queuedCount = list.count { it.status == ExportTaskStatus.QUEUED }
 
@@ -96,10 +108,12 @@ class ExportForegroundService : Service() {
                     }
                     val nowMs = SystemClock.elapsedRealtime()
                     val taskChanged = runningTask?.taskId != lastRunningTaskId
-                    if (taskChanged || nowMs - lastNotifyClockMs >= NOTIFY_THROTTLE_MS) {
+                    val thermalChanged = thermal != lastThermalState
+                    if (taskChanged || thermalChanged || nowMs - lastNotifyClockMs >= NOTIFY_THROTTLE_MS) {
                         lastRunningTaskId = runningTask?.taskId
+                        lastThermalState = thermal
                         lastNotifyClockMs = nowMs
-                        val notification = buildProgressNotification(runningTask, queuedCount)
+                        val notification = buildProgressNotification(runningTask, queuedCount, thermal)
                         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
                         runCatching { nm.notify(PROGRESS_NOTIFICATION_ID, notification) }
                     }
@@ -127,18 +141,50 @@ class ExportForegroundService : Service() {
         }
     }
 
-    private fun buildProgressNotification(runningTask: ExportTask?, queuedCount: Int): Notification {
+    private fun buildProgressNotification(
+        runningTask: ExportTask?,
+        queuedCount: Int,
+        thermalState: QueueThermalState
+    ): Notification {
         val pct = ((runningTask?.progress ?: 0f) * 100f).roundToInt().coerceIn(0, 100)
         val queueSuffix = if (queuedCount > 0) " · 排队剩余 $queuedCount 个" else ""
-        val contentTitle = if (runningTask != null) {
-            "正在无损导出 ($pct%)$queueSuffix"
-        } else {
-            "准备导出队列 ($queuedCount 个等待中)"
-        }
-        val contentText = if (runningTask != null) {
-            "${runningTask.title}（第 ${runningTask.currentSegment}/${runningTask.totalSegments} 段）"
-        } else {
-            "即将开始无损流复制…"
+        val isCompatibleMode = runningTask?.exportMode == ExportMode.COMPATIBLE_TRANSCODE
+        val modeVerb = if (isCompatibleMode) "兼容硬件转码合并" else "无损导出"
+
+        val contentTitle: String
+        val contentText: String
+        val subText: String
+
+        when (thermalState) {
+            is QueueThermalState.OverheatPaused -> {
+                val tempTag = thermalState.temperatureCelsius?.let {
+                    String.format(Locale.US, " (%.1f°C)", it)
+                }.orEmpty()
+                contentTitle = "设备高温已暂停队列$tempTag"
+                contentText = "剩余 $queuedCount 个排队任务等待降温恢复，点击可手动继续"
+                subText = "高温保护已触发"
+            }
+            is QueueThermalState.CoolingDown -> {
+                val tempTag = thermalState.temperatureCelsius?.let {
+                    String.format(Locale.US, " %.1f°C", it)
+                }.orEmpty()
+                contentTitle = "设备温度偏高，已启用温控冷却$tempTag"
+                contentText = "剩余 $queuedCount 个排队任务，约 ${thermalState.remainingSeconds} 秒后自动继续"
+                subText = "温控冷却保护"
+            }
+            QueueThermalState.Normal -> {
+                contentTitle = if (runningTask != null) {
+                    "正在$modeVerb ($pct%)$queueSuffix"
+                } else {
+                    "准备导出队列 ($queuedCount 个等待中)"
+                }
+                contentText = if (runningTask != null) {
+                    "${runningTask.title}（第 ${runningTask.currentSegment}/${runningTask.totalSegments} 段）"
+                } else {
+                    "即将开始后台导出…"
+                }
+                subText = if (isCompatibleMode) "兼容硬件转码 · 后台导出" else "零重编码 · 后台导出"
+            }
         }
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
@@ -165,7 +211,7 @@ class ExportForegroundService : Service() {
             .setSmallIcon(R.drawable.ic_stat_video_cut)
             .setContentTitle(contentTitle)
             .setContentText(contentText)
-            .setSubText("零重编码后台导出")
+            .setSubText(subText)
             .setProgress(100, pct, runningTask == null)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

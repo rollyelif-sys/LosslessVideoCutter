@@ -6,15 +6,26 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.lossless.videocutter.engine.DeviceHealthMonitor
+import com.lossless.videocutter.engine.EditorDraftStore
 import com.lossless.videocutter.engine.ExportQueueManager
+import com.lossless.videocutter.engine.ExportTempCleaner
+import com.lossless.videocutter.engine.KeyframeIndexCache
 import com.lossless.videocutter.engine.LosslessVideoTrimmer
+import com.lossless.videocutter.engine.ValidatedEditorDraft
 import com.lossless.videocutter.engine.VideoMetadataReader
 import com.lossless.videocutter.engine.VideoThumbnailExtractor
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
+import com.lossless.videocutter.model.QueueThermalState
+import com.lossless.videocutter.model.SpecAnalysisResult
+import com.lossless.videocutter.model.StoragePrecheckResult
 import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
+import com.lossless.videocutter.util.AppPreferences
+import com.lossless.videocutter.util.FormatUtils
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,6 +48,13 @@ data class SegmentMapping(
     val sourcePosMs: Long
 )
 
+data class LosslessSyncHint(
+    val actualSyncEditedMs: Long,
+    val actualSyncSourceMs: Long,
+    val shiftDeltaMs: Long,
+    val isAligned: Boolean
+)
+
 data class MainUiState(
     val videoSources: List<VideoInfo> = emptyList(),
     val isLoadingVideo: Boolean = false,
@@ -47,6 +65,7 @@ data class MainUiState(
     val isMuted: Boolean = false,
     val dpPerSecond: Float = 24f,
     val thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>> = emptyMap(),
+    val keyframesByUri: Map<Uri, LongArray> = emptyMap(),
     val coverSourceUri: Uri? = null,
     val coverKeyframeUs: Long? = null,
     val coverPreviewBitmap: ImageBitmap? = null,
@@ -55,6 +74,14 @@ data class MainUiState(
     val redoStack: List<List<VideoSegment>> = emptyList(),
     val showQuickSwitchBanner: Boolean = false,
     val showExportQueueSheet: Boolean = false,
+    val showSpecOutlierSheet: Boolean = false,
+    val showSettingsSheet: Boolean = false,
+    val customExportDisplayPath: String? = null,
+    val autoCleanOnExit: Boolean = false,
+    val privateCacheSizeBytes: Long = 0L,
+    val isCleaningCache: Boolean = false,
+    val storagePrecheckAlert: StoragePrecheckResult? = null,
+    val pendingDraft: ValidatedEditorDraft? = null,
     val recentAllCompletedHighlight: Boolean = false,
     val incompatibilityReports: List<VideoIncompatibilityReport> = emptyList(),
     val incompatibilityExtraNotes: List<String> = emptyList(),
@@ -83,6 +110,12 @@ data class MainUiState(
 
     val deletedDurationMs: Long
         get() = (totalOriginalDurationMs - editedDurationMs).coerceAtLeast(0L)
+
+    val exportMode: ExportMode
+        get() = VideoMetadataReader.evaluateExportMode(videoSources, segments)
+
+    val specAnalysis: SpecAnalysisResult
+        get() = VideoMetadataReader.analyzeSpecGroups(videoSources, segments)
 
     val selectedSegmentIndex: Int
         get() = segments.indexOfFirst { it.id == selectedSegmentId }
@@ -126,6 +159,27 @@ data class MainUiState(
         }
         return null
     }
+
+    /**
+     * 计算无损切点对齐提示（仅极速无损直拷模式显示；兼容硬件转码模式支持逐帧裁剪，返回 null 自动隐藏）。
+     */
+    fun computeLosslessSyncHint(editedMs: Long): LosslessSyncHint? {
+        if (exportMode == ExportMode.COMPATIBLE_TRANSCODE) return null
+        val mapping = mapEditedToSource(editedMs) ?: return null
+        val keyframes = keyframesByUri[mapping.segment.sourceUri] ?: return null
+        if (keyframes.isEmpty()) return null
+
+        val sourcePosUs = mapping.sourcePosMs * 1000L
+        val actualSyncUs = KeyframeIndexCache.findPreviousOrEqualSyncUs(keyframes, sourcePosUs) ?: return null
+        val shiftDeltaMs = ((sourcePosUs - actualSyncUs) / 1000L).coerceAtLeast(0L)
+        val actualSyncEditedMs = (editedMs - shiftDeltaMs).coerceAtLeast(mapping.editedStartMs)
+        return LosslessSyncHint(
+            actualSyncEditedMs = actualSyncEditedMs,
+            actualSyncSourceMs = (actualSyncUs / 1000L).coerceAtLeast(0L),
+            shiftDeltaMs = shiftDeltaMs,
+            isAligned = shiftDeltaMs < 100L
+        )
+    }
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -134,6 +188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     val exportTasks: StateFlow<List<ExportTask>> = ExportQueueManager.tasks
+    val thermalState: StateFlow<QueueThermalState> = ExportQueueManager.thermalState
 
     private val _isScrubbing = MutableStateFlow(false)
     val isScrubbing: StateFlow<Boolean> = _isScrubbing.asStateFlow()
@@ -143,12 +198,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var currentProjectSessionId = 0L
     private var loadVideoJob: Job? = null
     private val thumbnailJobs = ConcurrentHashMap<Uri, Job>()
+    private val keyframeJobs = ConcurrentHashMap<Uri, Job>()
     private var bannerAutoHideJob: Job? = null
     private var completedHighlightJob: Job? = null
+    private var draftSaveJob: Job? = null
 
     private val zoomLevels = listOf(4f, 8f, 14f, 24f, 40f, 68f, 110f)
 
     init {
+        val initApp = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                customExportDisplayPath = AppPreferences.getCustomExportDisplayPath(initApp),
+                autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(initApp)
+            )
+        }
+
         var hadActive = false
         var prevCompletedIds = emptySet<String>()
         viewModelScope.launch {
@@ -156,10 +221,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val activeCount = list.count {
                     it.status == ExportTaskStatus.RUNNING || it.status == ExportTaskStatus.QUEUED
                 }
-                val currentCompletedIds = list
-                    .filter { it.status == ExportTaskStatus.COMPLETED }
-                    .map { it.taskId }
-                    .toSet()
+                val completedTasks = list.filter { it.status == ExportTaskStatus.COMPLETED }
+                val currentCompletedIds = completedTasks.map { it.taskId }.toSet()
+                val newlyCompletedIds = currentCompletedIds - prevCompletedIds
+
+                // 若刚完成的任务因自定义 SAF 目录失效而回退至系统相册，轻提示告知用户
+                if (newlyCompletedIds.isNotEmpty()) {
+                    val notice = completedTasks
+                        .firstOrNull { it.taskId in newlyCompletedIds && !it.result?.fallbackNotice.isNullOrBlank() }
+                        ?.result?.fallbackNotice
+                    if (!notice.isNullOrBlank()) {
+                        _uiState.update { it.copy(toastMessage = notice) }
+                    }
+                }
 
                 if (activeCount > 0) {
                     hadActive = true
@@ -169,11 +243,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } else if (hadActive) {
                     hadActive = false
-                    if ((currentCompletedIds - prevCompletedIds).isNotEmpty()) {
+                    if (newlyCompletedIds.isNotEmpty()) {
                         triggerRecentCompletedHighlight()
                     }
                 }
                 prevCompletedIds = currentCompletedIds
+            }
+        }
+
+        // 冷启动自动任务 1：清理孤儿导出临时文件（释放 > 10MB 时轻提示）
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val reclaimedBytes = runCatching {
+                ExportTempCleaner.cleanOrphanTempFiles(
+                    context = app,
+                    activeTaskIds = ExportQueueManager.getActiveTaskIds()
+                )
+            }.getOrDefault(0L)
+            if (reclaimedBytes > ExportTempCleaner.TOAST_THRESHOLD_BYTES) {
+                _uiState.update {
+                    it.copy(toastMessage = "已自动清理残留导出缓存 ${FormatUtils.formatFileSizeMb(reclaimedBytes)}")
+                }
+            }
+        }
+
+        // 冷启动自动任务 2：静默校验未完成剪辑草稿
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val validated = runCatching {
+                EditorDraftStore.loadAndValidateDraft(app) { segmentIdGenerator.getAndIncrement() }
+            }.getOrNull()
+            if (validated != null && _uiState.value.segments.isEmpty()) {
+                _uiState.update { it.copy(pendingDraft = validated) }
             }
         }
     }
@@ -192,7 +293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 新建工程导入 1 个或多个视频（首个作为基准格式，后续视频自动校验无损合并兼容性）。
+     * 新建工程导入 1 个或多个视频（彻底解除格式阻断，支持任意编码/分辨率/横竖屏自由混拼，由双引擎自动路由导出）。
      */
     fun loadNewProjectVideos(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -201,6 +302,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         loadVideoJob?.cancel()
         thumbnailJobs.values.forEach { it.cancel() }
         thumbnailJobs.clear()
+        keyframeJobs.values.forEach { it.cancel() }
+        keyframeJobs.clear()
 
         val sessionId = projectSessionGenerator.getAndIncrement()
         currentProjectSessionId = sessionId
@@ -209,6 +312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isLoadingVideo = true,
+                    pendingDraft = null,
                     showQuickSwitchBanner = false,
                     toastMessage = null,
                     incompatibilityReports = emptyList(),
@@ -217,38 +321,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             try {
                 val app = getApplication<Application>()
-                val baseInfo = VideoMetadataReader.read(app, uris.first())
-                if (baseInfo.durationMs <= 0L) {
+                val acceptedSources = mutableListOf<VideoInfo>()
+                val newSegments = mutableListOf<VideoSegment>()
+                var unreadableCount = 0
+
+                for (uri in uris) {
+                    val info = runCatching { VideoMetadataReader.read(app, uri) }.getOrNull()
+                    if (info == null || info.durationMs <= 0L) {
+                        unreadableCount++
+                        continue
+                    }
+                    if (acceptedSources.none { it.uri == info.uri }) {
+                        acceptedSources.add(info)
+                    }
+                    newSegments.add(createFullSegment(info))
+                }
+
+                if (newSegments.isEmpty()) {
                     _uiState.update {
                         it.copy(
                             isLoadingVideo = false,
-                            toastMessage = "无法解析该视频时长，请选择标准 MP4 视频文件"
+                            toastMessage = "无法解析所选视频时长，请选择标准视频文件"
                         )
                     }
                     return@launch
-                }
-
-                val acceptedSources = mutableListOf(baseInfo)
-                val newSegments = mutableListOf(createFullSegment(baseInfo))
-                val rejectedReports = mutableListOf<VideoIncompatibilityReport>()
-                val extraNotes = mutableListOf<String>()
-
-                for (i in 1 until uris.size) {
-                    val uri = uris[i]
-                    val candInfo = runCatching { VideoMetadataReader.read(app, uri) }.getOrNull()
-                    if (candInfo == null || candInfo.durationMs <= 0L) {
-                        extraNotes.add("• 无法读取视频元数据：$uri")
-                        continue
-                    }
-                    val check = VideoMetadataReader.checkLosslessMergeCompatibility(baseInfo, candInfo)
-                    if (!check.compatible) {
-                        rejectedReports.add(check.report)
-                    } else {
-                        if (acceptedSources.none { it.uri == candInfo.uri }) {
-                            acceptedSources.add(candInfo)
-                        }
-                        newSegments.add(createFullSegment(candInfo))
-                    }
                 }
 
                 val totalDurMs = newSegments.sumOf { it.durationMs }
@@ -257,6 +353,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     totalDurMs >= 5 * 60_000L -> 14f
                     else -> 24f
                 }
+
+                val mode = VideoMetadataReader.evaluateExportMode(acceptedSources, newSegments)
+                val importToast = buildString {
+                    if (newSegments.size > 1) {
+                        append("已导入 ${newSegments.size} 段视频")
+                        if (mode == ExportMode.COMPATIBLE_TRANSCODE) {
+                            append("（将自动走兼容硬件转码合并）")
+                        }
+                    }
+                    if (unreadableCount > 0) {
+                        if (isNotEmpty()) append("，")
+                        append("跳过 $unreadableCount 个无法解析的文件")
+                    }
+                }.ifBlank { null }
 
                 _uiState.update {
                     it.copy(
@@ -275,13 +385,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         undoStack = emptyList(),
                         redoStack = emptyList(),
                         showQuickSwitchBanner = false,
-                        incompatibilityReports = rejectedReports,
-                        incompatibilityExtraNotes = extraNotes,
-                        toastMessage = if (newSegments.size > 1) "已导入 ${newSegments.size} 段视频" else null
+                        incompatibilityReports = emptyList(),
+                        incompatibilityExtraNotes = emptyList(),
+                        toastMessage = importToast
                     )
                 }
 
-                acceptedSources.forEach { src -> startThumbnailExtraction(src) }
+                acceptedSources.forEach { src -> startKeyframeIndexing(src) }
+                scheduleDraftSave()
             } catch (_: CancellationException) {
                 // ignore
             } catch (e: Exception) {
@@ -296,7 +407,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
-     * 在现有工程末尾「+ 添加视频」无损合并：先用 MediaExtractor 严格校验编解码与分辨率兼容性。
+     * 在现有工程末尾「+ 添加视频」：不再因为编码/分辨率/横竖屏/音频差异拦截，自动切换双引擎导出模式。
      */
     fun appendVideosToTimeline(uris: List<Uri>) {
         if (uris.isEmpty()) return
@@ -320,30 +431,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val app = getApplication<Application>()
                 val newlyAcceptedSources = mutableListOf<VideoInfo>()
                 val appendedSegments = mutableListOf<VideoSegment>()
-                val rejectedReports = mutableListOf<VideoIncompatibilityReport>()
-                val extraNotes = mutableListOf<String>()
+                var unreadableCount = 0
 
                 for (uri in uris) {
                     val candInfo = runCatching { VideoMetadataReader.read(app, uri) }.getOrNull()
                     if (candInfo == null || candInfo.durationMs <= 0L) {
-                        extraNotes.add("• 无法解析视频文件：$uri")
+                        unreadableCount++
                         continue
                     }
-                    val check = VideoMetadataReader.checkLosslessMergeCompatibility(baseInfo, candInfo)
-                    if (!check.compatible) {
-                        rejectedReports.add(check.report)
-                    } else {
-                        newlyAcceptedSources.add(candInfo)
-                        appendedSegments.add(createFullSegment(candInfo))
-                    }
+                    newlyAcceptedSources.add(candInfo)
+                    appendedSegments.add(createFullSegment(candInfo))
                 }
 
                 if (appendedSegments.isEmpty()) {
                     _uiState.update {
                         it.copy(
                             isLoadingVideo = false,
-                            incompatibilityReports = rejectedReports,
-                            incompatibilityExtraNotes = extraNotes
+                            toastMessage = "未能解析所选视频文件"
                         )
                     }
                     return@launch
@@ -358,6 +462,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val prevDuration = state.editedDurationMs
                     val updatedSegments = state.segments + appendedSegments
+                    val mode = VideoMetadataReader.evaluateExportMode(mergedSources, updatedSegments)
+                    val modeHint = when (mode) {
+                        ExportMode.COMPATIBLE_TRANSCODE -> "（已切换兼容硬件转码合并）"
+                        ExportMode.LOSSLESS_VIDEO_AUDIO_UNIFIED -> "（视频无损，音频自动统一）"
+                        ExportMode.LOSSLESS_DIRECT -> ""
+                    }
+                    val skipHint = if (unreadableCount > 0) "，跳过 $unreadableCount 个损坏文件" else ""
                     state.copy(
                         videoSources = mergedSources,
                         isLoadingVideo = false,
@@ -366,13 +477,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         editedPositionMs = prevDuration,
                         undoStack = (state.undoStack + listOf(state.segments)).takeLast(30),
                         redoStack = emptyList(),
-                        incompatibilityReports = rejectedReports,
-                        incompatibilityExtraNotes = extraNotes,
-                        toastMessage = "已追加 ${appendedSegments.size} 个视频片段到末尾"
+                        incompatibilityReports = emptyList(),
+                        incompatibilityExtraNotes = emptyList(),
+                        toastMessage = "已追加 ${appendedSegments.size} 段视频$modeHint$skipHint"
                     )
                 }
 
-                newlyAcceptedSources.forEach { src -> startThumbnailExtraction(src) }
+                newlyAcceptedSources.forEach { src -> startKeyframeIndexing(src) }
+                scheduleDraftSave()
             } catch (_: CancellationException) {
                 // ignore
             } catch (e: Exception) {
@@ -392,10 +504,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetEditorForNextVideo() {
         bannerAutoHideJob?.cancel()
         bannerAutoHideJob = null
+        draftSaveJob?.cancel()
+        draftSaveJob = null
         loadVideoJob?.cancel()
         thumbnailJobs.values.forEach { it.cancel() }
         thumbnailJobs.clear()
+        keyframeJobs.values.forEach { it.cancel() }
+        keyframeJobs.clear()
         currentProjectSessionId = projectSessionGenerator.getAndIncrement()
+
+        viewModelScope.launch {
+            EditorDraftStore.clearDraft(getApplication())
+        }
 
         _uiState.update {
             it.copy(
@@ -407,6 +527,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isPlaying = false,
                 dpPerSecond = 24f,
                 thumbnailsByUri = emptyMap(),
+                keyframesByUri = emptyMap(),
                 coverSourceUri = null,
                 coverKeyframeUs = null,
                 coverPreviewBitmap = null,
@@ -414,6 +535,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 undoStack = emptyList(),
                 redoStack = emptyList(),
                 showQuickSwitchBanner = false,
+                showSpecOutlierSheet = false,
                 incompatibilityReports = emptyList(),
                 incompatibilityExtraNotes = emptyList()
             )
@@ -431,6 +553,128 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             sourceDurationUs = durUs,
             sourceSizeBytes = info.fileSizeBytes
         )
+    }
+
+    private fun startKeyframeIndexing(info: VideoInfo) {
+        val uri = info.uri
+        if (_uiState.value.keyframesByUri.containsKey(uri) || keyframeJobs.containsKey(uri)) return
+
+        val sessionSnapshot = currentProjectSessionId
+        val job = viewModelScope.launch {
+            try {
+                val keyframes = KeyframeIndexCache.getOrBuild(
+                    context = getApplication(),
+                    uri = uri,
+                    durationUs = info.durationMs * 1000L
+                )
+                if (currentProjectSessionId != sessionSnapshot || keyframes.isEmpty()) return@launch
+                _uiState.update { state ->
+                    if (state.videoSources.any { it.uri == uri }) {
+                        state.copy(keyframesByUri = state.keyframesByUri + (uri to keyframes))
+                    } else {
+                        state
+                    }
+                }
+            } finally {
+                keyframeJobs.remove(uri)
+            }
+        }
+        keyframeJobs[uri] = job
+    }
+
+    /**
+     * 「上一关键帧」步进微调（支持同段二分查找与平滑跨段跳转）。
+     */
+    fun stepToPreviousKeyframe(currentEditedMs: Long): Long? {
+        val state = _uiState.value
+        val mapping = state.mapEditedToSource(currentEditedMs) ?: return null
+        val seg = mapping.segment
+        val keyframes = state.keyframesByUri[seg.sourceUri]
+
+        if (keyframes != null && keyframes.isNotEmpty()) {
+            val currentSourceUs = mapping.sourcePosMs * 1000L
+            val prevKfUs = KeyframeIndexCache.findStrictlyPreviousSyncUs(keyframes, currentSourceUs)
+            if (prevKfUs != null && prevKfUs >= seg.startUs) {
+                val targetEditedMs = mapping.editedStartMs + ((prevKfUs - seg.startUs) / 1000L)
+                return targetEditedMs.coerceIn(0L, state.editedDurationMs)
+            }
+        }
+
+        // 若当前不在本段开头，先吸附至本段开头
+        if (mapping.offsetInSegmentMs > 40L) {
+            return mapping.editedStartMs
+        }
+
+        // 已在本段开头：平滑切到上一段的最后一个有效关键帧
+        if (mapping.segmentIndex > 0) {
+            val prevIdx = mapping.segmentIndex - 1
+            val prevSeg = state.segments[prevIdx]
+            var prevEditedStart = 0L
+            for (i in 0 until prevIdx) prevEditedStart += state.segments[i].durationMs
+            val prevKeyframes = state.keyframesByUri[prevSeg.sourceUri]
+            if (prevKeyframes != null && prevKeyframes.isNotEmpty()) {
+                val lastKfInPrev = KeyframeIndexCache.findStrictlyPreviousSyncUs(
+                    prevKeyframes,
+                    prevSeg.endUs
+                )
+                if (lastKfInPrev != null && lastKfInPrev >= prevSeg.startUs) {
+                    return (prevEditedStart + (lastKfInPrev - prevSeg.startUs) / 1000L)
+                        .coerceIn(0L, state.editedDurationMs)
+                }
+            }
+            return prevEditedStart
+        }
+
+        return 0L
+    }
+
+    /**
+     * 「下一关键帧」步进微调（支持同段二分查找与平滑跨段跳转）。
+     */
+    fun stepToNextKeyframe(currentEditedMs: Long): Long? {
+        val state = _uiState.value
+        val mapping = state.mapEditedToSource(currentEditedMs) ?: return null
+        val seg = mapping.segment
+        val keyframes = state.keyframesByUri[seg.sourceUri]
+
+        if (keyframes != null && keyframes.isNotEmpty()) {
+            val currentSourceUs = mapping.sourcePosMs * 1000L
+            val nextKfUs = KeyframeIndexCache.findStrictlyNextSyncUs(keyframes, currentSourceUs)
+            if (nextKfUs != null && nextKfUs < seg.endUs) {
+                val targetEditedMs = mapping.editedStartMs + ((nextKfUs - seg.startUs) / 1000L)
+                return targetEditedMs.coerceIn(0L, state.editedDurationMs)
+            }
+        }
+
+        // 跨越至下一段的第一个有效关键帧（或下一段起点）
+        if (mapping.segmentIndex < state.segments.lastIndex) {
+            val nextIdx = mapping.segmentIndex + 1
+            val nextSeg = state.segments[nextIdx]
+            val nextEditedStart = mapping.editedEndMs
+            val nextKeyframes = state.keyframesByUri[nextSeg.sourceUri]
+            if (nextKeyframes != null && nextKeyframes.isNotEmpty()) {
+                val firstKfInNext = KeyframeIndexCache.findStrictlyNextSyncUs(
+                    nextKeyframes,
+                    nextSeg.startUs - 1_000L,
+                    toleranceUs = 0L
+                )
+                if (firstKfInNext != null && firstKfInNext < nextSeg.endUs) {
+                    return (nextEditedStart + (firstKfInNext - nextSeg.startUs) / 1000L)
+                        .coerceIn(0L, state.editedDurationMs)
+                }
+            }
+            return nextEditedStart.coerceIn(0L, state.editedDurationMs)
+        }
+
+        return state.editedDurationMs
+    }
+
+    fun setDpPerSecond(newDpPerSecond: Float) {
+        val clamped = newDpPerSecond.coerceIn(1.5f, 115f)
+        _uiState.update { state ->
+            if (kotlin.math.abs(state.dpPerSecond - clamped) < 0.05f) state
+            else state.copy(dpPerSecond = clamped)
+        }
     }
 
     private fun startThumbnailExtraction(info: VideoInfo) {
@@ -498,6 +742,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             segEditedStart += state.segments[i].durationMs
         }
         val seg = state.segments[idx]
+        state.videoSources.firstOrNull { it.uri == seg.sourceUri }?.let { startKeyframeIndexing(it) }
         val segEditedEnd = segEditedStart + seg.durationMs
         val isPlayheadInside = state.editedPositionMs >= segEditedStart &&
             (state.editedPositionMs < segEditedEnd || (idx == state.segments.lastIndex && state.editedPositionMs <= segEditedEnd))
@@ -538,6 +783,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toastMessage = "已前移至第 $idx 段"
             )
         }
+        scheduleDraftSave()
         return (idx - 1) to 0L
     }
 
@@ -563,6 +809,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toastMessage = "已后移至第 ${idx + 2} 段"
             )
         }
+        scheduleDraftSave()
         return (idx + 1) to 0L
     }
 
@@ -581,6 +828,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toastMessage = "已翻转全部 ${reversed.size} 段的拼接顺序"
             )
         }
+        scheduleDraftSave()
     }
 
     fun zoomIn() {
@@ -632,6 +880,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toastMessage = "已分割，当前共 ${newSegments.size} 段"
             )
         }
+        scheduleDraftSave()
     }
 
     fun deleteSelectedSegment(): Pair<Int, Long>? {
@@ -674,6 +923,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toastMessage = "已删除该片段，剩余 ${newSegments.size} 段"
             )
         }
+        scheduleDraftSave()
         return null
     }
 
@@ -699,6 +949,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             temp.copy(selectedSegmentId = mapping?.segment?.id ?: previousSegments.firstOrNull()?.id)
         }
+        scheduleDraftSave()
         return seekTarget
     }
 
@@ -724,6 +975,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             temp.copy(selectedSegmentId = mapping?.segment?.id ?: nextSegments.firstOrNull()?.id)
         }
+        scheduleDraftSave()
         return seekTarget
     }
 
@@ -751,6 +1003,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         toastMessage = "已设为无损封面（导出时自动置首）"
                     )
                 }
+                scheduleDraftSave()
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(
@@ -771,10 +1024,238 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 toastMessage = "已清除自定义封面（恢复默认首帧）"
             )
         }
+        scheduleDraftSave()
     }
 
     /**
-     * 非阻塞提交导出任务：将当前编辑状态深拷贝为快照入队，不暂停 ExoPlayer、不锁时间轴，并展示 5 秒快捷切视频浮条。
+     * 500ms 防抖自动保存剪辑草稿到 filesDir/editor_draft.json（防后台被杀白剪）。
+     */
+    private fun scheduleDraftSave() {
+        draftSaveJob?.cancel()
+        draftSaveJob = viewModelScope.launch {
+            delay(500L)
+            persistCurrentDraft()
+        }
+    }
+
+    /**
+     * 切后台（ON_STOP）时立即刷盘保存草稿。
+     */
+    fun flushDraftImmediately() {
+        draftSaveJob?.cancel()
+        draftSaveJob = null
+        val state = _uiState.value
+        if (state.segments.isEmpty()) return
+        viewModelScope.launch {
+            persistCurrentDraft()
+        }
+    }
+
+    private suspend fun persistCurrentDraft() {
+        val state = _uiState.value
+        if (state.segments.isEmpty()) return
+        EditorDraftStore.saveDraft(
+            context = getApplication(),
+            segments = state.segments,
+            coverSourceUri = state.coverSourceUri,
+            coverKeyframeUs = state.coverKeyframeUs,
+            editedPositionMs = state.editedPositionMs
+        )
+    }
+
+    /**
+     * 恢复冷启动检测到的未完成剪辑草稿。
+     */
+    fun restorePendingDraft() {
+        val draft = _uiState.value.pendingDraft ?: return
+        bannerAutoHideJob?.cancel()
+        loadVideoJob?.cancel()
+        thumbnailJobs.values.forEach { it.cancel() }
+        thumbnailJobs.clear()
+        keyframeJobs.values.forEach { it.cancel() }
+        keyframeJobs.clear()
+        currentProjectSessionId = projectSessionGenerator.getAndIncrement()
+
+        val totalDurMs = draft.segments.sumOf { it.durationMs }
+        val initialZoom = when {
+            totalDurMs >= 15 * 60_000L -> 8f
+            totalDurMs >= 5 * 60_000L -> 14f
+            else -> 24f
+        }
+        val dropNote = if (draft.droppedMissingCount > 0) {
+            "（已自动跳过 ${draft.droppedMissingCount} 个失效源片段）"
+        } else {
+            ""
+        }
+
+        _uiState.update {
+            it.copy(
+                videoSources = draft.sources,
+                isLoadingVideo = false,
+                segments = draft.segments,
+                selectedSegmentId = draft.segments.firstOrNull()?.id,
+                editedPositionMs = draft.editedPositionMs,
+                isPlaying = false,
+                dpPerSecond = initialZoom,
+                thumbnailsByUri = emptyMap(),
+                coverSourceUri = draft.coverSourceUri,
+                coverKeyframeUs = draft.coverKeyframeUs,
+                coverPreviewBitmap = null,
+                isCapturingCover = false,
+                undoStack = emptyList(),
+                redoStack = emptyList(),
+                pendingDraft = null,
+                toastMessage = "已恢复上次未完成的 ${draft.segments.size} 段剪辑$dropNote"
+            )
+        }
+
+        draft.sources.forEach { src -> startKeyframeIndexing(src) }
+        if (draft.coverSourceUri != null && draft.coverKeyframeUs != null) {
+            viewModelScope.launch {
+                val bmp = VideoThumbnailExtractor.extractSingleFrame(
+                    getApplication(),
+                    draft.coverSourceUri,
+                    draft.coverKeyframeUs
+                )
+                if (bmp != null) {
+                    _uiState.update { state ->
+                        if (state.coverSourceUri == draft.coverSourceUri) {
+                            state.copy(coverPreviewBitmap = bmp.asImageBitmap())
+                        } else {
+                            state
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun discardPendingDraft() {
+        _uiState.update { it.copy(pendingDraft = null) }
+        viewModelScope.launch {
+            EditorDraftStore.clearDraft(getApplication())
+        }
+    }
+
+    fun openSpecOutlierSheet() {
+        _uiState.update { it.copy(showSpecOutlierSheet = true) }
+    }
+
+    fun closeSpecOutlierSheet() {
+        _uiState.update { it.copy(showSpecOutlierSheet = false) }
+    }
+
+    /**
+     * 一键移出所有异类片段，仅保留主力规格组，并记入撤销栈支持一键撤销，自动切回「极速无损直拷」。
+     */
+    fun removeOutlierSegments() {
+        val state = _uiState.value
+        val analysis = state.specAnalysis
+        val primaryGroup = analysis.primaryGroup ?: return
+        if (!analysis.hasOutliers || primaryGroup.segments.isEmpty()) {
+            _uiState.update { it.copy(showSpecOutlierSheet = false) }
+            return
+        }
+
+        val removedCount = analysis.outlierSegmentCount
+        val keptSegments = primaryGroup.segments
+        val newTotalDur = keptSegments.sumOf { it.durationMs }
+        val clampedPos = state.editedPositionMs.coerceIn(0L, newTotalDur)
+        val activeUris = keptSegments.map { it.sourceUri }.toSet()
+
+        _uiState.update {
+            val keepCover = it.coverSourceUri == null || it.coverSourceUri in activeUris
+            it.copy(
+                segments = keptSegments,
+                selectedSegmentId = keptSegments.firstOrNull()?.id,
+                editedPositionMs = clampedPos,
+                coverSourceUri = if (keepCover) it.coverSourceUri else null,
+                coverKeyframeUs = if (keepCover) it.coverKeyframeUs else null,
+                coverPreviewBitmap = if (keepCover) it.coverPreviewBitmap else null,
+                undoStack = (it.undoStack + listOf(state.segments)).takeLast(30),
+                redoStack = emptyList(),
+                showSpecOutlierSheet = false,
+                toastMessage = "已移出 $removedCount 个异类片段，切换为极速无损直拷（支持撤销）"
+            )
+        }
+        scheduleDraftSave()
+    }
+
+    /**
+     * 按规格自动拆分为多个独立的纯无损导出任务，一次性提交至 ExportQueueManager（附带 _1080p_H264 等后缀）。
+     */
+    fun enqueueSplitBySpecTasks() {
+        val state = _uiState.value
+        val analysis = state.specAnalysis
+        if (analysis.groups.size <= 1) {
+            closeSpecOutlierSheet()
+            enqueueCurrentExport()
+            return
+        }
+
+        val app = getApplication<Application>()
+        val totalNewEstimatedBytes = analysis.groups.sumOf { group ->
+            group.segments.sumOf { it.estimatedBytes }
+        }
+        val hasCustomSafDir = AppPreferences.getCustomExportTreeUri(app) != null
+        val precheck = DeviceHealthMonitor.checkStorageBeforeEnqueue(
+            context = app,
+            newEstimatedBytes = totalNewEstimatedBytes,
+            activePendingEstimatedBytes = ExportQueueManager.getActivePendingEstimatedBytes(),
+            requiresCacheStaging = hasCustomSafDir || ExportQueueManager.hasActiveTranscodeTasks()
+        )
+        if (!precheck.passed) {
+            _uiState.update {
+                it.copy(
+                    showSpecOutlierSheet = false,
+                    storagePrecheckAlert = precheck
+                )
+            }
+            return
+        }
+
+        val sourceByUri = state.videoSources.associateBy { it.uri }
+        var submittedCount = 0
+        for (group in analysis.groups) {
+            val groupSegs = group.segments
+            if (groupSegs.isEmpty()) continue
+            val groupUris = groupSegs.map { it.sourceUri }.distinct()
+            val groupPrimary = sourceByUri[groupUris.first()] ?: state.primaryVideoInfo ?: continue
+            val groupOrigBytes = groupUris.sumOf { uri -> sourceByUri[uri]?.fileSizeBytes ?: 0L }
+            val groupMode = VideoMetadataReader.evaluateExportMode(state.videoSources, groupSegs)
+            val groupCoverUri = state.coverSourceUri?.takeIf { it in groupUris }
+            val groupCoverUs = if (groupCoverUri != null) state.coverKeyframeUs else null
+
+            ExportQueueManager.enqueue(
+                context = app,
+                primaryVideoInfo = groupPrimary,
+                totalOriginalSizeBytes = groupOrigBytes,
+                segments = groupSegs,
+                coverSourceUri = groupCoverUri,
+                coverKeyframeUs = groupCoverUs,
+                exportMode = groupMode,
+                customFileSuffix = group.specKey.fileNameSuffix,
+                customTitlePrefix = "无损拆分(${group.specKey.resolutionTag} ${group.specKey.codecShortName})"
+            )
+            submittedCount++
+        }
+
+        bannerAutoHideJob?.cancel()
+        _uiState.update {
+            it.copy(
+                showSpecOutlierSheet = false,
+                showQuickSwitchBanner = submittedCount > 0,
+                toastMessage = "已按规格拆分为 $submittedCount 个纯无损导出任务入队"
+            )
+        }
+        bannerAutoHideJob = viewModelScope.launch {
+            delay(5_000L)
+            _uiState.update { it.copy(showQuickSwitchBanner = false) }
+        }
+    }
+
+    /**
+     * 非阻塞提交导出任务：先执行存储空间双份预检，通过后深拷贝快照入队并展示 5 秒快捷切视频浮条。
      */
     fun enqueueCurrentExport() {
         val state = _uiState.value
@@ -784,13 +1265,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val app = getApplication<Application>()
+        val hasCustomSafDir = AppPreferences.getCustomExportTreeUri(app) != null
+        val requiresCacheStaging = hasCustomSafDir ||
+            state.exportMode == ExportMode.COMPATIBLE_TRANSCODE ||
+            ExportQueueManager.hasActiveTranscodeTasks()
+        val precheck = DeviceHealthMonitor.checkStorageBeforeEnqueue(
+            context = app,
+            newEstimatedBytes = state.estimatedOutputBytes,
+            activePendingEstimatedBytes = ExportQueueManager.getActivePendingEstimatedBytes(),
+            requiresCacheStaging = requiresCacheStaging
+        )
+        if (!precheck.passed) {
+            _uiState.update { it.copy(storagePrecheckAlert = precheck) }
+            return
+        }
+
         ExportQueueManager.enqueue(
-            context = getApplication(),
+            context = app,
             primaryVideoInfo = primaryInfo,
             totalOriginalSizeBytes = state.totalOriginalSizeBytes,
             segments = state.segments,
             coverSourceUri = state.coverSourceUri,
-            coverKeyframeUs = state.coverKeyframeUs
+            coverKeyframeUs = state.coverKeyframeUs,
+            exportMode = state.exportMode
         )
 
         bannerAutoHideJob?.cancel()
@@ -798,6 +1296,123 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         bannerAutoHideJob = viewModelScope.launch {
             delay(5_000L)
             _uiState.update { it.copy(showQuickSwitchBanner = false) }
+        }
+    }
+
+    fun dismissStoragePrecheckDialog() {
+        _uiState.update { it.copy(storagePrecheckAlert = null) }
+    }
+
+    fun resumeQueueFromThermalPause() {
+        ExportQueueManager.resumeFromThermalPause()
+        _uiState.update { it.copy(toastMessage = "已手动恢复导出队列") }
+    }
+
+    fun markTaskSourcesCleaned(taskId: String) {
+        ExportQueueManager.markSourcesCleaned(taskId)
+    }
+
+    fun showToastMessage(message: String) {
+        _uiState.update { it.copy(toastMessage = message) }
+    }
+
+    fun openSettingsSheet() {
+        val app = getApplication<Application>()
+        _uiState.update {
+            it.copy(
+                showSettingsSheet = true,
+                customExportDisplayPath = AppPreferences.getCustomExportDisplayPath(app),
+                autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(app)
+            )
+        }
+        refreshPrivateCacheSize()
+    }
+
+    fun closeSettingsSheet() {
+        _uiState.update { it.copy(showSettingsSheet = false) }
+    }
+
+    private fun refreshPrivateCacheSize() {
+        viewModelScope.launch {
+            val bytes = ExportTempCleaner.calculateTotalPrivateCacheBytes(getApplication())
+            _uiState.update { it.copy(privateCacheSizeBytes = bytes) }
+        }
+    }
+
+    fun onCustomExportFolderSelected(treeUri: Uri) {
+        val app = getApplication<Application>()
+        val displayPath = AppPreferences.setCustomExportTree(app, treeUri)
+        _uiState.update {
+            it.copy(
+                customExportDisplayPath = displayPath,
+                toastMessage = "已设置独立导出目录：$displayPath"
+            )
+        }
+    }
+
+    fun resetExportFolderToDefault() {
+        AppPreferences.clearCustomExportTree(getApplication())
+        _uiState.update {
+            it.copy(
+                customExportDisplayPath = null,
+                toastMessage = "已恢复默认导出位置：Movies/无损剪辑"
+            )
+        }
+    }
+
+    fun setAutoCleanOnExit(enabled: Boolean) {
+        AppPreferences.setAutoCleanOnExitEnabled(getApplication(), enabled)
+        _uiState.update { it.copy(autoCleanOnExit = enabled) }
+    }
+
+    /**
+     * 一键清理本地缓存与记录：清空缩略图磁盘/内存缓存、非活跃导出临时文件、草稿文件及已完成/失败/取消的历史任务。
+     * 严禁删除任何已导出的成品视频，且跳过当前仍在 RUNNING/QUEUED 的活跃任务。
+     */
+    fun cleanAllCachesAndRecords() {
+        if (_uiState.value.isCleaningCache) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCleaningCache = true) }
+            try {
+                val app = getApplication<Application>()
+                val activeIds = ExportQueueManager.getActiveTaskIds()
+                ExportTempCleaner.cleanAllPrivateCaches(
+                    context = app,
+                    activeTaskIds = activeIds,
+                    clearDraft = true
+                )
+                ExportQueueManager.clearFinishedTasks()
+                val remainingBytes = ExportTempCleaner.calculateTotalPrivateCacheBytes(app)
+                _uiState.update {
+                    it.copy(
+                        isCleaningCache = false,
+                        privateCacheSizeBytes = remainingBytes,
+                        pendingDraft = null,
+                        toastMessage = "已清空全部缓存与历史记录，已导出视频不受影响"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isCleaningCache = false,
+                        toastMessage = "清理缓存时发生异常：${e.localizedMessage ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 退出/切后台自动清痕：当开关开启且无活跃后台导出任务时，自动清理缩略图磁盘缓存与已完成任务记录。
+     */
+    fun performAutoCleanOnExitIfEnabled() {
+        val app = getApplication<Application>()
+        if (!AppPreferences.isAutoCleanOnExitEnabled(app)) return
+        if (ExportQueueManager.getActiveTaskIds().isNotEmpty()) return
+
+        viewModelScope.launch {
+            com.lossless.videocutter.engine.ThumbnailCacheManager.clearMemoryAndDiskCache(app)
+            ExportQueueManager.clearFinishedTasks()
         }
     }
 

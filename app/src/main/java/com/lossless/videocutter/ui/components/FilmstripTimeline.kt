@@ -5,7 +5,12 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -27,18 +32,25 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -46,13 +58,35 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lossless.videocutter.engine.ThumbnailCacheManager
 import com.lossless.videocutter.model.VideoSegment
+import com.lossless.videocutter.ui.LosslessSyncHint
 import com.lossless.videocutter.util.FormatUtils
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 private val PlayheadYellow = Color(0xFFFACC15)
-private const val SCRUB_SEEK_THROTTLE_MS = 70L // 60ms~80ms 拖动节流，避免解码队列堆积
+private val SyncMarkerCyan = Color(0xFF38BDF8)
+private const val THUMB_TARGET_WIDTH_PX = 160
+private const val THUMB_TARGET_HEIGHT_PX = 90
+private const val MAX_DP_PER_SECOND = 115f
+
+private data class VisibleThumbSlot(
+    val sourceUri: Uri,
+    val fileSize: Long,
+    val lastModified: Long,
+    val quantizedTimeMs: Long,
+    val cacheKey: String
+)
 
 @Composable
 fun FilmstripTimeline(
@@ -60,31 +94,73 @@ fun FilmstripTimeline(
     isMultiSource: Boolean,
     selectedSegmentId: Long?,
     editedDurationMs: Long,
-    editedPositionMs: Long,
+    isExternalScrubbing: Boolean,
+    isScrubbingFlow: StateFlow<Boolean>,
+    editedPositionMsProvider: () -> Long,
+    losslessSyncHintProvider: () -> LosslessSyncHint?,
     dpPerSecond: Float,
-    thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>>,
+    onDpPerSecondChange: (Float) -> Unit,
     onSelectSegment: (Long) -> Unit,
     onAppendVideoClick: () -> Unit,
     onScrubStart: () -> Unit,
     onScrubPosition: (Long) -> Unit,
-    onScrubThrottledSeek: (Long) -> Unit,
     onScrubFinished: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val density = LocalDensity.current
-    val pxPerSecond = with(density) { dpPerSecond.dp.toPx() }.coerceAtLeast(1f)
+    val uiScope = rememberCoroutineScope()
+
     val scrollState = rememberScrollState()
     var wasUserScrolling by remember { mutableStateOf(false) }
-    var lastLiveSeekClock by remember { mutableLongStateOf(0L) }
+    var isPinchZooming by remember { mutableStateOf(false) }
+    var pendingAnchorScrollX by remember { mutableStateOf<Int?>(null) }
 
-    // 监听用户手动滑动时间轴：
-    // - 开始拖动：立即通知切换 CLOSEST_SYNC 并挂起缩略图抽帧
-    // - 拖动过程：70ms 节流 seekTo，杜绝解码队列拥塞
-    // - 手指松开：执行最终一次精准 seek 并恢复 EXACT
+    // 缩略图版本号：每从 L2 磁盘或抽帧新加载进 L1 缓存时递增，触发轻量局部重绘
+    var thumbRenderVersion by remember { mutableIntStateOf(0) }
+    // 缓存各源视频的 lastModified 时间戳，避免重复查 ContentResolver
+    var lastModifiedByUri by remember { mutableStateOf<Map<Uri, Long>>(emptyMap()) }
+
+    val latestDpPerSecond by rememberUpdatedState(dpPerSecond)
+    val latestOnDpPerSecondChange by rememberUpdatedState(onDpPerSecondChange)
+
+    val uniqueSourceUris = remember(segments) { segments.map { it.sourceUri }.distinct() }
+    LaunchedEffect(uniqueSourceUris) {
+        val resolved = withContext(Dispatchers.IO) {
+            uniqueSourceUris.associateWith { uri ->
+                ThumbnailCacheManager.resolveLastModified(context, uri)
+            }
+        }
+        lastModifiedByUri = resolved
+    }
+
+    val pxPerSecond = with(density) { dpPerSecond.dp.toPx() }.coerceAtLeast(1f)
+    val totalDurationSec = (editedDurationMs / 1000f).coerceAtLeast(1f)
+
+    // 当双指缩放触发锚点滚动修正时，等待新布局 maxValue 就绪后立刻对齐，并同步更新中心游标时间，避免松手回跳
+    LaunchedEffect(dpPerSecond, scrollState.maxValue, pendingAnchorScrollX) {
+        val target = pendingAnchorScrollX
+        if (target != null) {
+            val clampedScrollX = target.coerceIn(0, scrollState.maxValue)
+            scrollState.scrollTo(clampedScrollX)
+            val newCenterMs = ((clampedScrollX / pxPerSecond) * 1000f).toLong()
+                .coerceIn(0L, editedDurationMs)
+            onScrubPosition(newCenterMs)
+            pendingAnchorScrollX = null
+        }
+    }
+
+    // 监听用户单指手动滑动时间轴（双指缩放期间屏蔽单指拖动）
     LaunchedEffect(scrollState, pxPerSecond, editedDurationMs) {
-        snapshotFlow { scrollState.isScrollInProgress to scrollState.value }
+        snapshotFlow { Triple(scrollState.isScrollInProgress, scrollState.value, isPinchZooming) }
             .distinctUntilChanged()
-            .collect { (scrolling, scrollX) ->
+            .collect { (scrolling, scrollX, pinching) ->
+                if (pinching) {
+                    if (wasUserScrolling) {
+                        wasUserScrolling = false
+                    }
+                    return@collect
+                }
                 val computedMs = ((scrollX / pxPerSecond) * 1000f).toLong()
                     .coerceIn(0L, editedDurationMs)
                 if (scrolling) {
@@ -93,126 +169,441 @@ fun FilmstripTimeline(
                         onScrubStart()
                     }
                     onScrubPosition(computedMs)
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (now - lastLiveSeekClock >= SCRUB_SEEK_THROTTLE_MS) {
-                        lastLiveSeekClock = now
-                        onScrubThrottledSeek(computedMs)
-                    }
                 } else if (wasUserScrolling) {
                     wasUserScrolling = false
-                    onScrubPosition(computedMs)
                     onScrubFinished(computedMs)
                 }
             }
     }
 
-    // 播放中、缩放轨道或外部微调时，自动将轨道对齐到中心指针
-    LaunchedEffect(editedPositionMs, pxPerSecond, scrollState.maxValue) {
-        if (!scrollState.isScrollInProgress) {
-            val targetScrollX = ((editedPositionMs / 1000f) * pxPerSecond).roundToInt()
-                .coerceIn(0, scrollState.maxValue)
-            if (kotlin.math.abs(scrollState.value - targetScrollX) > 1) {
-                scrollState.scrollTo(targetScrollX)
-            }
+    // 播放中、拖动主进度条或外部微调时同步滚动位置
+    LaunchedEffect(scrollState, pxPerSecond, editedDurationMs) {
+        snapshotFlow {
+            Triple(editedPositionMsProvider(), scrollState.maxValue, isExternalScrubbing)
         }
+            .distinctUntilChanged()
+            .collect { (posMs, maxVal, _) ->
+                if (!scrollState.isScrollInProgress && !wasUserScrolling && !isPinchZooming && pendingAnchorScrollX == null) {
+                    val targetScrollX = ((posMs / 1000f) * pxPerSecond).roundToInt()
+                        .coerceIn(0, maxVal)
+                    if (abs(scrollState.value - targetScrollX) > 1) {
+                        scrollState.scrollTo(targetScrollX)
+                    }
+                }
+            }
     }
 
-    val totalTrackWidthDp = ((editedDurationMs / 1000f) * dpPerSecond).coerceAtLeast(24f).dp
-
-    BoxWithConstraints(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(106.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF0A0D14))
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        val halfViewportWidth = maxWidth / 2
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val viewportWidthDp = maxWidth.value.coerceAtLeast(160f)
+            val viewportWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(160f)
+            val halfViewportWidth = maxWidth / 2
+            val halfViewportPx = viewportWidthPx / 2f
 
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .horizontalScroll(scrollState)
-        ) {
-            // 1. 顶部时间刻度尺
-            Row(
-                modifier = Modifier
-                    .height(26.dp)
-                    .padding(top = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Spacer(modifier = Modifier.width(halfViewportWidth))
-                TimeRulerStrip(
-                    editedDurationMs = editedDurationMs,
-                    dpPerSecond = dpPerSecond,
-                    modifier = Modifier
-                        .width(totalTrackWidthDp)
-                        .fillMaxHeight()
-                )
-                Spacer(modifier = Modifier.width(halfViewportWidth))
+            // 最小缩放：完整展示整条时间轴（左右留余量）
+            val minDpPerSecond = remember(viewportWidthDp, totalDurationSec) {
+                ((viewportWidthDp * 0.85f) / totalDurationSec).coerceIn(1.5f, 24f)
             }
 
-            // 2. 多段视频缩略图轨道 + 末尾「+」追加按钮（剪映同款）
-            Row(
-                modifier = Modifier
-                    .height(68.dp)
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+            // 视口虚拟化懒加载：仅解码可见屏幕 + 左右各 1 屏缓冲内缺失的缩略图槽位，快速缩放或滑出自动取消过时协程
+            LaunchedEffect(segments, dpPerSecond, viewportWidthPx, lastModifiedByUri) {
+                if (segments.isEmpty()) return@LaunchedEffect
+                val tileWidthPx = with(density) { (60.dp.toPx() * 16f / 9f).coerceAtLeast(36f) }
+                val quantStepMs = quantizeStepMsForZoom(dpPerSecond)
+
+                snapshotFlow { scrollState.value }
+                    .distinctUntilChanged { old, new -> abs(old - new) < (tileWidthPx * 0.5f).toInt() }
+                    .collectLatest { scrollX ->
+                        val visibleCenterMs = ((scrollX / pxPerSecond) * 1000f).toLong()
+                        val viewportDurMs = ((viewportWidthPx / pxPerSecond) * 1000f).toLong().coerceAtLeast(1_000L)
+                        val windowStartMs = (visibleCenterMs - viewportDurMs * 1.5f).toLong().coerceAtLeast(0L)
+                        val windowEndMs = (visibleCenterMs + viewportDurMs * 1.5f).toLong()
+
+                        val neededSlots = collectVisibleThumbSlots(
+                            segments = segments,
+                            dpPerSecond = dpPerSecond,
+                            pxPerSecond = pxPerSecond,
+                            tileWidthPx = tileWidthPx,
+                            quantStepMs = quantStepMs,
+                            windowStartMs = windowStartMs,
+                            windowEndMs = windowEndMs,
+                            lastModifiedByUri = lastModifiedByUri
+                        )
+
+                        var loadedInBatch = 0
+                        for (slot in neededSlots) {
+                            if (ThumbnailCacheManager.getFromMemory(slot.cacheKey) != null) continue
+                            val bmp = ThumbnailCacheManager.loadThumbnail(
+                                context = context,
+                                sourceUri = slot.sourceUri,
+                                fileSize = slot.fileSize,
+                                lastModified = slot.lastModified,
+                                quantizedTimeMs = slot.quantizedTimeMs,
+                                targetWidth = THUMB_TARGET_WIDTH_PX,
+                                targetHeight = THUMB_TARGET_HEIGHT_PX,
+                                isScrubbingFlow = isScrubbingFlow
+                            )
+                            if (bmp != null) {
+                                loadedInBatch++
+                                if (loadedInBatch % 2 == 1) {
+                                    thumbRenderVersion++
+                                }
+                            }
+                        }
+                        if (loadedInBatch > 0) {
+                            thumbRenderVersion++
+                        }
+                    }
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Spacer(modifier = Modifier.width(halfViewportWidth))
+                // 顶部轻量条：左侧无损关键帧对齐提示（兼容合并模式自动隐藏），右侧「重置缩放」
+                TimelineAlignmentHeaderBar(
+                    syncHintProvider = losslessSyncHintProvider,
+                    onResetZoom = {
+                        onDpPerSecondChange(minDpPerSecond)
+                    }
+                )
 
-                segments.forEachIndexed { index, segment ->
-                    val segWidthDp = ((segment.durationMs / 1000f) * dpPerSecond)
-                        .coerceAtLeast(20f).dp
-                    val isSelected = segment.id == selectedSegmentId
-                    val segThumbs = thumbnailsByUri[segment.sourceUri].orEmpty()
+                val totalTrackWidthDp = ((editedDurationMs / 1000f) * dpPerSecond).coerceAtLeast(24f).dp
 
-                    ClipThumbnailBlock(
-                        segment = segment,
-                        index = index,
-                        showSourceName = isMultiSource,
-                        isSelected = isSelected,
-                        thumbnails = segThumbs,
-                        onClick = { onSelectSegment(segment.id) },
-                        modifier = Modifier
-                            .width(segWidthDp)
-                            .fillMaxHeight()
-                            .padding(horizontal = 1.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(8.dp))
-
-                // 轨道末尾醒目的「+」添加视频按钮
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Color.White)
-                        .clickable(onClick = onAppendVideoClick),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .height(106.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF0A0D14))
+                        // 多指双指捏合缩放手势（Initial 阶段拦截两指事件，彻底隔离单指滚动与切段误触）
+                        .pointerInput(editedDurationMs, viewportWidthPx, minDpPerSecond) {
+                            awaitEachGesture {
+                                var localPinching = false
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val pressedCount = event.changes.count { it.pressed }
+                                    if (pressedCount >= 2) {
+                                        if (!localPinching) {
+                                            localPinching = true
+                                            isPinchZooming = true
+                                        }
+                                        val zoom = event.calculateZoom()
+                                        if (zoom != 1f && zoom.isFinite()) {
+                                            val oldDp = latestDpPerSecond
+                                            val newDp = (oldDp * zoom).coerceIn(minDpPerSecond, MAX_DP_PER_SECOND)
+                                            if (abs(newDp - oldDp) > 0.05f) {
+                                                val centroid = event.calculateCentroid(useCurrent = true)
+                                                val anchorX = if (centroid != Offset.Unspecified) {
+                                                    centroid.x
+                                                } else {
+                                                    halfViewportPx
+                                                }
+                                                val oldPxPerSec = with(density) { oldDp.dp.toPx() }.coerceAtLeast(1f)
+                                                val newPxPerSec = with(density) { newDp.dp.toPx() }.coerceAtLeast(1f)
+                                                val anchorTimeSec = (scrollState.value + anchorX - halfViewportPx) / oldPxPerSec
+                                                val newScrollX = (anchorTimeSec * newPxPerSec - (anchorX - halfViewportPx))
+                                                    .roundToInt()
+                                                    .coerceAtLeast(0)
+                                                pendingAnchorScrollX = newScrollX
+                                                latestOnDpPerSecondChange(newDp)
+                                            }
+                                        }
+                                        event.changes.forEach { it.consume() }
+                                    } else if (pressedCount == 0) {
+                                        if (localPinching) {
+                                            localPinching = false
+                                            isPinchZooming = false
+                                            val finalPxPerSec = with(density) { latestDpPerSecond.dp.toPx() }.coerceAtLeast(1f)
+                                            val finalMs = ((scrollState.value / finalPxPerSec) * 1000f).toLong()
+                                                .coerceIn(0L, editedDurationMs)
+                                            onScrubFinished(finalMs)
+                                        }
+                                        break
+                                    } else if (localPinching) {
+                                        // 尾指尚未抬起（2 -> 1）：持续消费事件，严防误触发单指拖动或切段
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            }
+                        }
                 ) {
-                    Text(
-                        text = "+",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF0F172A)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .horizontalScroll(scrollState, enabled = !isPinchZooming)
+                    ) {
+                        // 1. 顶部时间刻度尺（支持双击一键重置缩放看全貌）
+                        Row(
+                            modifier = Modifier
+                                .height(26.dp)
+                                .padding(top = 4.dp)
+                                .pointerInput(minDpPerSecond) {
+                                    detectTapGestures(
+                                        onDoubleTap = {
+                                            uiScope.launch {
+                                                latestOnDpPerSecondChange(minDpPerSecond)
+                                            }
+                                        }
+                                    )
+                                },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Spacer(modifier = Modifier.width(halfViewportWidth))
+                            TimeRulerStrip(
+                                editedDurationMs = editedDurationMs,
+                                dpPerSecond = dpPerSecond,
+                                modifier = Modifier
+                                    .width(totalTrackWidthDp)
+                                    .fillMaxHeight()
+                            )
+                            Spacer(modifier = Modifier.width(halfViewportWidth))
+                        }
+
+                        // 2. 多段视频缩略图轨道 + 末尾「+」追加按钮（剪映同款）
+                        Row(
+                            modifier = Modifier
+                                .height(68.dp)
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Spacer(modifier = Modifier.width(halfViewportWidth))
+
+                            val quantStepMs = quantizeStepMsForZoom(dpPerSecond)
+
+                            segments.forEachIndexed { index, segment ->
+                                val segWidthDp = ((segment.durationMs / 1000f) * dpPerSecond)
+                                    .coerceAtLeast(20f).dp
+                                val isSelected = segment.id == selectedSegmentId
+                                val lastMod = lastModifiedByUri[segment.sourceUri] ?: 0L
+
+                                ClipThumbnailBlock(
+                                    segment = segment,
+                                    index = index,
+                                    showSourceName = isMultiSource,
+                                    isSelected = isSelected,
+                                    lastModified = lastMod,
+                                    quantStepMs = quantStepMs,
+                                    renderVersion = thumbRenderVersion,
+                                    onClick = { onSelectSegment(segment.id) },
+                                    modifier = Modifier
+                                        .width(segWidthDp)
+                                        .fillMaxHeight()
+                                        .padding(horizontal = 1.dp)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            // 轨道末尾醒目的「+」添加视频按钮
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.White)
+                                    .clickable(onClick = onAppendVideoClick),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "+",
+                                    fontSize = 20.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF0F172A)
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.width((halfViewportWidth - 42.dp).coerceAtLeast(8.dp)))
+                        }
+                    }
+
+                    // 2.5 无损真实切点前向吸附虚线刻度与偏移高亮带（仅极速无损直拷模式且存在 >= 0.1s 偏移时绘制）
+                    LosslessSyncOverlayCanvas(
+                        syncHintProvider = losslessSyncHintProvider,
+                        currentEditedMsProvider = editedPositionMsProvider,
+                        pxPerSecond = pxPerSecond,
+                        modifier = Modifier.matchParentSize()
+                    )
+
+                    // 3. 居中固定的黄色播放头指针
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .width(2.5.dp)
+                            .fillMaxHeight()
+                            .padding(vertical = 4.dp)
+                            .background(PlayheadYellow, RoundedCornerShape(2.dp))
                     )
                 }
-
-                Spacer(modifier = Modifier.width((halfViewportWidth - 42.dp).coerceAtLeast(8.dp)))
             }
         }
+    }
+}
 
-        // 3. 居中固定的黄色播放头指针
-        Box(
+@Composable
+private fun TimelineAlignmentHeaderBar(
+    syncHintProvider: () -> LosslessSyncHint?,
+    onResetZoom: () -> Unit
+) {
+    val hint = syncHintProvider()
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        if (hint != null) {
+            val hintText = if (hint.isAligned) {
+                "✓ 已对齐关键帧（零偏移无损切点）"
+            } else {
+                val shiftSec = hint.shiftDeltaMs / 1000.0
+                val formattedShift = String.format(Locale.US, "-%.1fs", shiftSec)
+                "无损切点将前移对齐至 ${FormatUtils.formatTimePrecise(hint.actualSyncEditedMs)}（$formattedShift）"
+            }
+            val hintColor = if (hint.isAligned) Color(0xFF4ADE80) else SyncMarkerCyan
+            Text(
+                text = hintText,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                color = hintColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        } else {
+            Text(
+                text = "双指捏合可无级缩放时间轴 · 双击刻度尺看全貌",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        Text(
+            text = "重置缩放",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.primary,
             modifier = Modifier
-                .align(Alignment.Center)
-                .width(2.5.dp)
-                .fillMaxHeight()
-                .padding(vertical = 4.dp)
-                .background(PlayheadYellow, RoundedCornerShape(2.dp))
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onResetZoom)
+                .padding(horizontal = 6.dp, vertical = 2.dp)
         )
     }
+}
+
+@Composable
+private fun LosslessSyncOverlayCanvas(
+    syncHintProvider: () -> LosslessSyncHint?,
+    currentEditedMsProvider: () -> Long,
+    pxPerSecond: Float,
+    modifier: Modifier = Modifier
+) {
+    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f) }
+
+    Canvas(modifier = modifier) {
+        val hint = syncHintProvider() ?: return@Canvas
+        if (hint.isAligned || hint.shiftDeltaMs < 100L) return@Canvas
+
+        val centerX = size.width / 2f
+        val deltaPx = (hint.shiftDeltaMs / 1000f) * pxPerSecond
+        val syncX = (centerX - deltaPx).coerceAtLeast(0f)
+        if (centerX - syncX < 2f) return@Canvas
+
+        // 半透明高亮区：展示真实前向吸附区间
+        drawRect(
+            color = SyncMarkerCyan.copy(alpha = 0.16f),
+            topLeft = Offset(syncX, 26.dp.toPx()),
+            size = Size(centerX - syncX, (size.height - 30.dp.toPx()).coerceAtLeast(1f))
+        )
+        // 半透明虚线刻度：标出真实无损起切位置
+        drawLine(
+            color = SyncMarkerCyan.copy(alpha = 0.9f),
+            start = Offset(syncX, 4.dp.toPx()),
+            end = Offset(syncX, size.height - 4.dp.toPx()),
+            strokeWidth = 2.dp.toPx(),
+            pathEffect = dashEffect
+        )
+    }
+}
+
+private fun quantizeStepMsForZoom(dpPerSecond: Float): Long {
+    return when {
+        dpPerSecond >= 60f -> 250L
+        dpPerSecond >= 28f -> 500L
+        dpPerSecond >= 14f -> 1_000L
+        dpPerSecond >= 7f -> 2_000L
+        else -> 5_000L
+    }
+}
+
+private fun quantizeTimeMs(rawMs: Long, stepMs: Long): Long {
+    if (stepMs <= 1L) return rawMs.coerceAtLeast(0L)
+    return ((rawMs.toDouble() / stepMs.toDouble()).roundToLong() * stepMs).coerceAtLeast(0L)
+}
+
+private fun collectVisibleThumbSlots(
+    segments: List<VideoSegment>,
+    dpPerSecond: Float,
+    pxPerSecond: Float,
+    tileWidthPx: Float,
+    quantStepMs: Long,
+    windowStartMs: Long,
+    windowEndMs: Long,
+    lastModifiedByUri: Map<Uri, Long>
+): List<VisibleThumbSlot> {
+    val result = ArrayList<VisibleThumbSlot>(32)
+    val seenKeys = HashSet<String>(32)
+    var accEditedMs = 0L
+
+    for (seg in segments) {
+        val segDurMs = seg.durationMs.coerceAtLeast(1L)
+        val segStartEdited = accEditedMs
+        val segEndEdited = accEditedMs + segDurMs
+        accEditedMs = segEndEdited
+
+        if (segEndEdited < windowStartMs || segStartEdited > windowEndMs) {
+            continue
+        }
+
+        val segWidthPx = ((segDurMs / 1000f) * pxPerSecond).coerceAtLeast(20f)
+        val tileCount = ceil(segWidthPx / tileWidthPx).toInt().coerceAtLeast(1)
+        val lastMod = lastModifiedByUri[seg.sourceUri] ?: 0L
+
+        for (i in 0 until tileCount) {
+            val ratio = (i + 0.5f) / tileCount.toFloat()
+            val tileEditedMs = segStartEdited + (segDurMs * ratio).toLong()
+            if (tileEditedMs < windowStartMs || tileEditedMs > windowEndMs) continue
+
+            val rawSourceMs = seg.startMs + (segDurMs * ratio).toLong()
+            val qTimeMs = quantizeTimeMs(rawSourceMs, quantStepMs)
+                .coerceIn(0L, (seg.sourceDurationUs / 1000L - 1L).coerceAtLeast(0L))
+            val key = ThumbnailCacheManager.buildCacheKey(
+                sourceUri = seg.sourceUri,
+                fileSize = seg.sourceSizeBytes,
+                lastModified = lastMod,
+                quantizedTimeMs = qTimeMs,
+                targetHeight = THUMB_TARGET_HEIGHT_PX
+            )
+            if (seenKeys.add(key)) {
+                result.add(
+                    VisibleThumbSlot(
+                        sourceUri = seg.sourceUri,
+                        fileSize = seg.sourceSizeBytes,
+                        lastModified = lastMod,
+                        quantizedTimeMs = qTimeMs,
+                        cacheKey = key
+                    )
+                )
+            }
+        }
+    }
+    return result
 }
 
 @Composable
@@ -259,7 +650,7 @@ private fun TimeRulerStrip(
                 if (isMajor) {
                     val mins = s / 60
                     val secs = s % 60
-                    val label = String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
+                    val label = String.format(Locale.US, "%02d:%02d", mins, secs)
                     drawContext.canvas.nativeCanvas.drawText(label, x + 2.dp.toPx(), textBaselineY, textPaint)
                 }
             }
@@ -274,7 +665,9 @@ private fun ClipThumbnailBlock(
     index: Int,
     showSourceName: Boolean,
     isSelected: Boolean,
-    thumbnails: List<Pair<Long, ImageBitmap>>,
+    lastModified: Long,
+    quantStepMs: Long,
+    renderVersion: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -289,27 +682,38 @@ private fun ClipThumbnailBlock(
             .border(borderWidth, borderColor, shape)
             .clickable(onClick = onClick)
     ) {
-        if (thumbnails.isNotEmpty()) {
-            Canvas(modifier = Modifier.fillMaxSize()) {
-                val tileWidthPx = (size.height * 16f / 9f).coerceAtLeast(36f)
-                val tileCount = kotlin.math.ceil(size.width / tileWidthPx).toInt().coerceAtLeast(1)
-                val segDur = segment.durationMs.coerceAtLeast(1L)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            // 读取 renderVersion 建立 Compose 局部重绘依赖
+            @Suppress("UNUSED_VARIABLE")
+            val versionTick = renderVersion
 
-                for (i in 0 until tileCount) {
-                    val leftPx = (i * tileWidthPx).roundToInt()
-                    val rightPx = (((i + 1) * tileWidthPx).roundToInt()).coerceAtMost(size.width.roundToInt())
-                    val drawW = (rightPx - leftPx).coerceAtLeast(1)
-                    val ratio = (i + 0.5f) / tileCount.toFloat()
-                    val targetSourceMs = segment.startMs + (segDur * ratio).toLong()
+            val tileWidthPx = (size.height * 16f / 9f).coerceAtLeast(36f)
+            val tileCount = ceil(size.width / tileWidthPx).toInt().coerceAtLeast(1)
+            val segDur = segment.durationMs.coerceAtLeast(1L)
+            val maxSourceMs = (segment.sourceDurationUs / 1000L - 1L).coerceAtLeast(0L)
 
-                    val nearest = findNearestThumbnail(thumbnails, targetSourceMs)
-                    if (nearest != null) {
-                        drawImage(
-                            image = nearest,
-                            dstOffset = IntOffset(leftPx, 0),
-                            dstSize = IntSize(drawW, size.height.roundToInt())
-                        )
-                    }
+            for (i in 0 until tileCount) {
+                val leftPx = (i * tileWidthPx).roundToInt()
+                val rightPx = (((i + 1) * tileWidthPx).roundToInt()).coerceAtMost(size.width.roundToInt())
+                val drawW = (rightPx - leftPx).coerceAtLeast(1)
+                val ratio = (i + 0.5f) / tileCount.toFloat()
+                val rawSourceMs = segment.startMs + (segDur * ratio).toLong()
+                val qTimeMs = quantizeTimeMs(rawSourceMs, quantStepMs).coerceIn(0L, maxSourceMs)
+
+                val cacheKey = ThumbnailCacheManager.buildCacheKey(
+                    sourceUri = segment.sourceUri,
+                    fileSize = segment.sourceSizeBytes,
+                    lastModified = lastModified,
+                    quantizedTimeMs = qTimeMs,
+                    targetHeight = THUMB_TARGET_HEIGHT_PX
+                )
+                val bmp = ThumbnailCacheManager.getFromMemory(cacheKey)
+                if (bmp != null) {
+                    drawImage(
+                        image = bmp.asImageBitmap(),
+                        dstOffset = IntOffset(leftPx, 0),
+                        dstSize = IntSize(drawW, size.height.roundToInt())
+                    )
                 }
             }
         }
@@ -339,27 +743,4 @@ private fun ClipThumbnailBlock(
             )
         }
     }
-}
-
-private fun findNearestThumbnail(
-    thumbnails: List<Pair<Long, ImageBitmap>>,
-    targetMs: Long
-): ImageBitmap? {
-    if (thumbnails.isEmpty()) return null
-    var low = 0
-    var high = thumbnails.lastIndex
-    while (low < high) {
-        val mid = (low + high) ushr 1
-        if (thumbnails[mid].first < targetMs) {
-            low = mid + 1
-        } else {
-            high = mid
-        }
-    }
-    if (low > 0) {
-        val prevDiff = kotlin.math.abs(thumbnails[low - 1].first - targetMs)
-        val currDiff = kotlin.math.abs(thumbnails[low].first - targetMs)
-        if (prevDiff < currDiff) return thumbnails[low - 1].second
-    }
-    return thumbnails[low].second
 }

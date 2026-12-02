@@ -48,9 +48,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.lossless.videocutter.model.CompatibilityItemRow
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportResult
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
+import com.lossless.videocutter.model.QueueThermalState
 import com.lossless.videocutter.model.VideoIncompatibilityReport
 import com.lossless.videocutter.util.FormatUtils
 import java.util.Locale
@@ -150,10 +152,13 @@ fun EnqueuedQuickSwitchBanner(
 @Composable
 fun ExportQueueBottomSheet(
     tasks: List<ExportTask>,
+    thermalState: QueueThermalState,
+    onResumeFromThermalPause: () -> Unit,
     onCancelRunningTask: (String) -> Unit,
     onRemoveQueuedTask: (String) -> Unit,
     onClearFinishedTasks: () -> Unit,
     onPlayOutput: (ExportResult) -> Unit,
+    onCleanSourceVideos: (ExportTask) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -194,7 +199,7 @@ fun ExportQueueBottomSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "单任务串行零重编码 · 切后台或锁屏不中断",
+                        text = "同规格极速无损直拷 · 异规格后台硬件转码 · 锁屏不中断",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -212,6 +217,14 @@ fun ExportQueueBottomSheet(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
+
+            if (thermalState !is QueueThermalState.Normal) {
+                ThermalStatusBanner(
+                    thermalState = thermalState,
+                    onResumeNow = onResumeFromThermalPause
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
 
             if (tasks.isEmpty()) {
                 Box(
@@ -264,7 +277,8 @@ fun ExportQueueBottomSheet(
                         items(finishedTasks, key = { it.taskId }) { task ->
                             FinishedTaskCard(
                                 task = task,
-                                onPlayOutput = onPlayOutput
+                                onPlayOutput = onPlayOutput,
+                                onCleanSourceVideos = { onCleanSourceVideos(task) }
                             )
                         }
                     }
@@ -273,6 +287,80 @@ fun ExportQueueBottomSheet(
         }
     }
 }
+
+@Composable
+private fun ThermalStatusBanner(
+    thermalState: QueueThermalState,
+    onResumeNow: () -> Unit
+) {
+    val (bgColor, titleColor, titleText, detailText) = when (thermalState) {
+        is QueueThermalState.OverheatPaused -> {
+            val temp = thermalState.temperatureCelsius?.let { String.format(Locale.US, "（%.1f°C）", it) }.orEmpty()
+            Quad(
+                Color(0xFF450A0A),
+                Color(0xFFFCA5A5),
+                "设备高温保护，已暂停后续排队任务$temp",
+                "等待降温后自动恢复，或点击右侧手动继续"
+            )
+        }
+        is QueueThermalState.CoolingDown -> {
+            val temp = thermalState.temperatureCelsius?.let { String.format(Locale.US, "（%.1f°C）", it) }.orEmpty()
+            Quad(
+                Color(0xFF431407),
+                Color(0xFFFDBA74),
+                "设备温度偏高，已启用温控冷却$temp",
+                "约 ${thermalState.remainingSeconds} 秒后自动继续下一个任务"
+            )
+        }
+        QueueThermalState.Normal -> return
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = bgColor,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = titleText,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = titleColor
+                )
+                Text(
+                    text = detailText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFFE2E8F0)
+                )
+            }
+            FilledTonalButton(
+                onClick = onResumeNow,
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "立即继续",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 
 @Composable
 private fun QueueSectionHeader(title: String) {
@@ -394,7 +482,8 @@ private fun QueuedTaskCard(
 @Composable
 private fun FinishedTaskCard(
     task: ExportTask,
-    onPlayOutput: (ExportResult) -> Unit
+    onPlayOutput: (ExportResult) -> Unit,
+    onCleanSourceVideos: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -415,58 +504,98 @@ private fun FinishedTaskCard(
                     ""
                 }
 
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Text(
-                            text = res?.displayName ?: task.title,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        if (res != null) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text(
-                                text = "耗时 ${FormatUtils.formatElapsedSeconds(res.elapsedMs)} · 大小 ${FormatUtils.formatFileSizeMb(res.outputSizeBytes)}$reductionText",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color(0xFF4ADE80)
-                            )
-                            Text(
-                                text = res.displayPath,
-                                style = MaterialTheme.typography.labelSmall,
+                                text = res?.displayName ?: task.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.onSurface
                             )
+                            if (res != null) {
+                                Text(
+                                    text = "耗时 ${FormatUtils.formatElapsedSeconds(res.elapsedMs)} · 大小 ${FormatUtils.formatFileSizeMb(res.outputSizeBytes)}$reductionText",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF4ADE80)
+                                )
+                                Text(
+                                    text = res.displayPath,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        if (res != null) {
+                            FilledTonalButton(
+                                onClick = { onPlayOutput(res) },
+                                shape = RoundedCornerShape(8.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                colors = ButtonDefaults.filledTonalButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            ) {
+                                Text(
+                                    text = "播放",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
 
-                    if (res != null) {
-                        FilledTonalButton(
-                            onClick = { onPlayOutput(res) },
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
+                    // 仅对 COMPLETED 且输出文件真实存在（size > 0）且包含源清单的任务展示「清理源视频」按钮
+                    if (res != null && res.outputSizeBytes > 0L && task.sourceUris.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
                         ) {
-                            Text(
-                                text = "播放",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold
-                            )
+                            if (task.sourceCleaned) {
+                                OutlinedButton(
+                                    onClick = {},
+                                    enabled = false,
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "✓ 已移入回收站",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onCleanSourceVideos,
+                                    shape = RoundedCornerShape(8.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "清理源视频（${task.sourceUris.size} 个）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
                         }
                     }
                 }

@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.model.VideoInfo
@@ -41,12 +42,16 @@ import kotlin.math.roundToInt
 fun VideoInfoHeader(
     primaryVideo: VideoInfo?,
     sourceCount: Int,
+    exportMode: ExportMode,
+    outlierSegmentCount: Int,
     totalOriginalDurationMs: Long,
     totalOriginalSizeBytes: Long,
     isLoading: Boolean,
     exportTasks: List<ExportTask>,
     recentAllCompletedHighlight: Boolean,
+    onOpenSpecOutlierSheet: () -> Unit,
     onOpenExportQueue: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenLocalPickerNew: () -> Unit,
     onOpenLocalPickerAppend: () -> Unit,
     onPickFromSaf: () -> Unit,
@@ -100,6 +105,22 @@ fun VideoInfoHeader(
                         onClick = onOpenExportQueue
                     )
 
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable(onClick = onOpenSettings)
+                    ) {
+                        Text(
+                            text = "设置",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        )
+                    }
+
                     if (primaryVideo != null) {
                         Button(
                             onClick = onOpenLocalPickerAppend,
@@ -144,6 +165,11 @@ fun VideoInfoHeader(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    ExportModeBadge(
+                        exportMode = exportMode,
+                        outlierSegmentCount = outlierSegmentCount,
+                        onOpenSpecOutlierSheet = onOpenSpecOutlierSheet
+                    )
                     InfoBadge(label = "原总长", value = FormatUtils.formatTimePrecise(totalOriginalDurationMs))
                     if (primaryVideo.effectiveWidth > 0 && primaryVideo.effectiveHeight > 0) {
                         InfoBadge(
@@ -247,6 +273,57 @@ private fun ExportQueueStatusPill(
                 color = contentColor
             )
         }
+    }
+}
+
+@Composable
+private fun ExportModeBadge(
+    exportMode: ExportMode,
+    outlierSegmentCount: Int,
+    onOpenSpecOutlierSheet: () -> Unit
+) {
+    val isClickableOutlier = exportMode == ExportMode.COMPATIBLE_TRANSCODE && outlierSegmentCount > 0
+    val (bgColor, textColor, labelText) = when {
+        isClickableOutlier -> Triple(
+            Color(0xFF7C2D12),
+            Color(0xFFFDBA74),
+            "兼容合并 · 发现 $outlierSegmentCount 个异类片段，点此处理 ▾"
+        )
+        exportMode == ExportMode.COMPATIBLE_TRANSCODE -> Triple(
+            Color(0xFF7C2D12),
+            Color(0xFFFDBA74),
+            "兼容合并（后台硬件转码）"
+        )
+        exportMode == ExportMode.LOSSLESS_VIDEO_AUDIO_UNIFIED -> Triple(
+            Color(0xFF14532D),
+            Color(0xFF86EFAC),
+            "极速无损直拷 · 视频无损，音频自动统一"
+        )
+        else -> Triple(
+            Color(0xFF14532D),
+            Color(0xFF4ADE80),
+            "极速无损直拷"
+        )
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = bgColor,
+        modifier = if (isClickableOutlier) {
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onOpenSpecOutlierSheet)
+        } else {
+            Modifier
+        }
+    ) {
+        Text(
+            text = labelText,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = textColor,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
     }
 }
 
