@@ -21,6 +21,7 @@ import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.model.QueueThermalState
+import com.lossless.videocutter.util.AppPreferences
 import com.lossless.videocutter.util.CrashLogger
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -239,8 +240,9 @@ class ExportForegroundService : Service() {
         } else {
             "导出队列处理结束"
         }
+        val albumName = AppPreferences.getExportAlbumDisplayName(this)
         val body = when {
-            failedCount == 0 -> "成功导出 $completedCount 个视频至系统相册「Movies/无损剪辑」"
+            failedCount == 0 -> "成功导出 $completedCount 个视频至相册「$albumName」"
             completedCount > 0 -> "成功 $completedCount 个，失败 $failedCount 个，点击查看详情"
             else -> "共 $failedCount 个任务导出失败，点击查看原因"
         }

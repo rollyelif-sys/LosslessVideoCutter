@@ -98,6 +98,7 @@ import com.lossless.videocutter.ui.components.CrashReportDialog
 import com.lossless.videocutter.ui.components.DraftRecoveryDialog
 import com.lossless.videocutter.ui.components.EditorToolBar
 import com.lossless.videocutter.ui.components.EnqueuedQuickSwitchBanner
+import com.lossless.videocutter.ui.components.ExportAlbumPickerBottomSheet
 import com.lossless.videocutter.ui.components.ExportQueueBottomSheet
 import com.lossless.videocutter.ui.components.FilmstripTimeline
 import com.lossless.videocutter.ui.components.LegacyDeleteSourceConfirmDialog
@@ -290,23 +291,6 @@ fun MainScreen(
     val requestNotificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { /* 拒绝通知权限时仍保持前台服务与内存队列正常导出 */ }
-
-    // 自定义导出独立文件夹选择器（SAF ACTION_OPEN_DOCUMENT_TREE）
-    val openExportTreeLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        if (treeUri != null) {
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            val persisted = runCatching {
-                context.contentResolver.takePersistableUriPermission(treeUri, flags)
-            }.isSuccess
-            if (persisted) {
-                viewModel.onCustomExportFolderSelected(treeUri)
-            } else {
-                viewModel.showToastMessage("无法获取该文件夹的持久写入权限，请尝试其他本地文件夹")
-            }
-        }
-    }
 
     // 接收外部「分享」或「打开方式」传入的视频
     LaunchedEffect(incomingVideoUri) {
@@ -1157,23 +1141,38 @@ fun MainScreen(
         )
     }
 
-    // 导出与隐私设置底部抽屉（SAF 独立导出目录 + 一键清痕 + 退出自动清痕 + 导出后自动清理源视频）
+    // 导出与隐私设置底部抽屉（视频导出相册 + 一键清痕 + 退出自动清痕 + 导出后自动清理源视频）
     if (uiState.showSettingsSheet) {
         SettingsBottomSheet(
-            customExportDisplayPath = uiState.customExportDisplayPath,
+            exportAlbumDisplayName = uiState.exportAlbumDisplayName,
+            exportAlbumRelativePath = uiState.exportAlbumRelativePath,
+            isCustomExportAlbum = uiState.isCustomExportAlbum,
             privateCacheSizeBytes = uiState.privateCacheSizeBytes,
             isCleaningCache = uiState.isCleaningCache,
             autoCleanOnExit = uiState.autoCleanOnExit,
             autoCleanSourceAfterExport = uiState.autoCleanSourceAfterExport,
             hdrToSdrEnabled = uiState.hdrToSdrEnabled,
-            onPickCustomExportFolder = { openExportTreeLauncher.launch(null) },
-            onResetDefaultExportFolder = viewModel::resetExportFolderToDefault,
+            onOpenExportAlbumPicker = viewModel::openExportAlbumPickerSheet,
+            onResetDefaultExportAlbum = viewModel::resetExportAlbumToDefault,
             onCleanCachesAndRecords = viewModel::cleanAllCachesAndRecords,
             onToggleAutoCleanOnExit = viewModel::setAutoCleanOnExit,
             onToggleAutoCleanSourceAfterExport = viewModel::setAutoCleanSourceAfterExport,
             onToggleHdrToSdr = viewModel::setHdrToSdrEnabled,
             onViewLastCrashLog = viewModel::openLastCrashLogFromSettings,
             onDismiss = viewModel::closeSettingsSheet
+        )
+    }
+
+    // 「选择视频导出相册」底部抽屉（列出本机 Movies/ 与 DCIM/ 相册 + 支持新建相册与恢复默认）
+    if (uiState.showAlbumPickerSheet) {
+        ExportAlbumPickerBottomSheet(
+            albums = uiState.writableAlbums,
+            isLoading = uiState.isLoadingAlbums,
+            selectedRelativePath = uiState.exportAlbumRelativePath,
+            onSelectAlbum = viewModel::selectExportAlbum,
+            onCreateNewAlbum = viewModel::createAndSelectExportAlbum,
+            onResetDefaultAlbum = viewModel::resetExportAlbumToDefault,
+            onDismiss = viewModel::closeExportAlbumPickerSheet
         )
     }
 

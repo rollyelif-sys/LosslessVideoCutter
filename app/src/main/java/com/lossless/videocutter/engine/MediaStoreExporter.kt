@@ -12,13 +12,13 @@ import android.os.Environment
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
-import androidx.documentfile.provider.DocumentFile
 import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportResult
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.util.AppPreferences
+import com.lossless.videocutter.util.CrashLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -90,38 +90,9 @@ object MediaStoreExporter {
             mode = resolvedMode,
             customFileSuffix = customFileSuffix
         )
-        val displayPath = "Movies/$OUTPUT_SUBFOLDER/$outputFileName"
+        val targetRelativePath = AppPreferences.getExportAlbumRelativePath(context)
 
-        // 检查是否配置了自定义 SAF 独立导出目录（先校验权限与目录存在性，失效时自动回退系统公共 MediaStore）
-        val customTreeUri = AppPreferences.getCustomExportTreeUri(context)
-        var fallbackNotice: String? = null
-        if (customTreeUri != null) {
-            if (AppPreferences.isCustomExportTreeValid(context, customTreeUri)) {
-                return@withContext exportToCustomSafTree(
-                    context = context,
-                    treeUri = customTreeUri,
-                    taskId = taskId,
-                    totalOriginalSizeBytes = totalOriginalSizeBytes,
-                    sourceCount = sourceCount,
-                    segments = normalized,
-                    sourceInfos = sourceInfos,
-                    initialMode = resolvedMode,
-                    coverSourceUri = coverSourceUri,
-                    coverKeyframeUs = coverKeyframeUs,
-                    muteAudio = muteAudio,
-                    extraRotationDegrees = extraRotationDegrees,
-                    hdrToSdr = hdrToSdr,
-                    outputFileName = outputFileName,
-                    startClockMs = startClockMs,
-                    onModeResolved = onModeResolved,
-                    onProgress = onProgress
-                )
-            } else {
-                fallbackNotice = "自定义导出目录已失效，已自动回退保存至系统相册「Movies/$OUTPUT_SUBFOLDER」"
-            }
-        }
-
-        val mediaStoreResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return@withContext if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             exportWithMediaStoreApi29Plus(
                 context = context,
                 taskId = taskId,
@@ -136,7 +107,7 @@ object MediaStoreExporter {
                 extraRotationDegrees = extraRotationDegrees,
                 hdrToSdr = hdrToSdr,
                 outputFileName = outputFileName,
-                displayPath = displayPath,
+                targetRelativePath = targetRelativePath,
                 startClockMs = startClockMs,
                 onModeResolved = onModeResolved,
                 onProgress = onProgress
@@ -155,16 +126,11 @@ object MediaStoreExporter {
                 extraRotationDegrees = extraRotationDegrees,
                 hdrToSdr = hdrToSdr,
                 outputFileName = outputFileName,
-                displayPath = displayPath,
+                targetRelativePath = targetRelativePath,
                 startClockMs = startClockMs,
                 onModeResolved = onModeResolved,
                 onProgress = onProgress
             )
-        }
-        return@withContext if (fallbackNotice != null) {
-            mediaStoreResult.copy(fallbackNotice = fallbackNotice)
-        } else {
-            mediaStoreResult
         }
     }
 
@@ -207,21 +173,6 @@ object MediaStoreExporter {
                 .take(32)
             val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
             val fileName = "${base}_原画截图_${ts}.jpg"
-
-            val customTreeUri = AppPreferences.getCustomExportTreeUri(context)
-            if (customTreeUri != null && AppPreferences.isCustomExportTreeValid(context, customTreeUri)) {
-                val treeDoc = DocumentFile.fromTreeUri(context, customTreeUri)
-                val docFile = treeDoc?.createFile("image/jpeg", fileName.removeSuffix(".jpg"))
-                if (docFile != null) {
-                    context.contentResolver.openOutputStream(docFile.uri, "wt")?.use { out ->
-                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
-                        out.flush()
-                    } ?: throw IOException("无法写入自定义文件夹截图")
-                    val treePath = AppPreferences.getCustomExportDisplayPath(context)
-                        ?: AppPreferences.resolveTreeDisplayPath(context, customTreeUri)
-                    return@withContext docFile.uri to "$treePath/${docFile.name ?: fileName}"
-                }
-            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = context.contentResolver
@@ -312,42 +263,6 @@ object MediaStoreExporter {
             currentCoroutineContext().ensureActive()
             val stagedSize = tempFile.length().coerceAtLeast(1L)
 
-            val customTreeUri = AppPreferences.getCustomExportTreeUri(context)
-            var fallbackNotice: String? = null
-            if (customTreeUri != null) {
-                if (AppPreferences.isCustomExportTreeValid(context, customTreeUri)) {
-                    val treeDoc = DocumentFile.fromTreeUri(context, customTreeUri)
-                        ?: throw IOException("无法访问自定义导出文件夹")
-                    val docFile = treeDoc.createFile("audio/mp4", outputFileName.removeSuffix(".m4a"))
-                        ?: throw IOException("无法在自定义文件夹创建音频文件")
-                    try {
-                        copyTempFileToMediaStore(context, tempFile, docFile.uri, segments.size, onProgress)
-                        runCatching { tempFile.delete() }
-                        onProgress(1f, segments.size, segments.size)
-                        val treePath = AppPreferences.getCustomExportDisplayPath(context)
-                            ?: AppPreferences.resolveTreeDisplayPath(context, customTreeUri)
-                        val finalName = docFile.name ?: outputFileName
-                        return ExportResult(
-                            outputUri = docFile.uri,
-                            displayName = finalName,
-                            displayPath = "$treePath/$finalName",
-                            elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
-                            outputSizeBytes = queryActualStatSize(context, docFile.uri).takeIf { it > 0L } ?: stagedSize,
-                            originalSizeBytes = totalOriginalSizeBytes,
-                            segmentCount = segments.size,
-                            sourceVideoCount = sourceCount,
-                            exportMode = ExportMode.LOSSLESS_DIRECT,
-                            exportAction = ExportAction.AUDIO_ONLY_M4A
-                        )
-                    } catch (t: Throwable) {
-                        runCatching { docFile.delete() }
-                        throw t
-                    }
-                } else {
-                    fallbackNotice = "自定义导出目录已失效，已自动回退保存至「Music/$OUTPUT_SUBFOLDER」"
-                }
-            }
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = context.contentResolver
                 val relPath = "${Environment.DIRECTORY_MUSIC}/$OUTPUT_SUBFOLDER"
@@ -383,8 +298,7 @@ object MediaStoreExporter {
                         segmentCount = segments.size,
                         sourceVideoCount = sourceCount,
                         exportMode = ExportMode.LOSSLESS_DIRECT,
-                        exportAction = ExportAction.AUDIO_ONLY_M4A,
-                        fallbackNotice = fallbackNotice
+                        exportAction = ExportAction.AUDIO_ONLY_M4A
                     )
                 } catch (t: Throwable) {
                     runCatching { resolver.delete(outUri, null, null) }
@@ -412,265 +326,11 @@ object MediaStoreExporter {
                     segmentCount = segments.size,
                     sourceVideoCount = sourceCount,
                     exportMode = ExportMode.LOSSLESS_DIRECT,
-                    exportAction = ExportAction.AUDIO_ONLY_M4A,
-                    fallbackNotice = fallbackNotice
+                    exportAction = ExportAction.AUDIO_ONLY_M4A
                 )
             }
         } finally {
             if (tempFile.exists()) runCatching { tempFile.delete() }
-        }
-    }
-
-    /**
-     * 导出至用户通过 SAF 选定的独立公共文件夹（与 App 沙盒彻底解绑，卸载 App 不丢成品）：
-     * - 导出引擎先写 `cacheDir/export_temp/export_<taskId>.mp4` 保证极速；
-     * - 完成后通过 `DocumentFile.createFile` + 4MB 大缓冲区流式拷贝至目标独立目录；
-     * - 拷贝完成或发生异常/取消时立即删除临时缓存文件，绝不在 App 私有目录残留成品。
-     */
-    private suspend fun exportToCustomSafTree(
-        context: Context,
-        treeUri: Uri,
-        taskId: String,
-        totalOriginalSizeBytes: Long,
-        sourceCount: Int,
-        segments: List<VideoSegment>,
-        sourceInfos: Map<Uri, VideoInfo>,
-        initialMode: ExportMode,
-        coverSourceUri: Uri?,
-        coverKeyframeUs: Long?,
-        muteAudio: Boolean,
-        extraRotationDegrees: Int,
-        hdrToSdr: Boolean,
-        outputFileName: String,
-        startClockMs: Long,
-        onModeResolved: (ExportMode) -> Unit,
-        onProgress: (Float, Int, Int) -> Unit
-    ): ExportResult {
-        val tempCacheFile = ExportTempCleaner.tempFileForTask(context, taskId)
-        var createdDocFile: DocumentFile? = null
-        var actualMode = initialMode
-
-        try {
-            if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
-
-            if (initialMode == ExportMode.COMPATIBLE_TRANSCODE) {
-                CompatibleVideoMerger.mergeWithHardwareTranscode(
-                    context = context,
-                    outputPath = tempCacheFile.absolutePath,
-                    segments = segments,
-                    sourceInfos = sourceInfos,
-                    muteAudio = muteAudio,
-                    extraRotationDegrees = extraRotationDegrees,
-                    hdrToSdr = hdrToSdr
-                ) { transcodeProgress, currentSeg, totalSeg ->
-                    onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
-                }
-            } else {
-                try {
-                    LosslessVideoTrimmer.trimAndConcat(
-                        context = context,
-                        outputPath = tempCacheFile.absolutePath,
-                        outputFd = null,
-                        rawSegments = segments,
-                        coverSourceUri = coverSourceUri,
-                        coverKeyframeUs = coverKeyframeUs,
-                        muteAudio = muteAudio,
-                        extraRotationDegrees = extraRotationDegrees
-                    ) { muxProgress, currentSeg, totalSeg ->
-                        onProgress((muxProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
-                    }
-                } catch (e: Throwable) {
-                    if (e is CancellationException) throw e
-                    if (sourceCount <= 1) throw e
-                    actualMode = ExportMode.COMPATIBLE_TRANSCODE
-                    onModeResolved(actualMode)
-                    if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
-                    CompatibleVideoMerger.mergeWithHardwareTranscode(
-                        context = context,
-                        outputPath = tempCacheFile.absolutePath,
-                        segments = segments,
-                        sourceInfos = sourceInfos,
-                        muteAudio = muteAudio,
-                        extraRotationDegrees = extraRotationDegrees,
-                        hdrToSdr = hdrToSdr
-                    ) { transcodeProgress, currentSeg, totalSeg ->
-                        onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
-                    }
-                }
-            }
-
-            currentCoroutineContext().ensureActive()
-
-            val treeDoc = DocumentFile.fromTreeUri(context, treeUri)
-            val createName = outputFileName.removeSuffix(".mp4")
-            val docFile = if (treeDoc != null && treeDoc.exists() && treeDoc.isDirectory && treeDoc.canWrite()) {
-                treeDoc.createFile("video/mp4", createName)
-            } else {
-                null
-            }
-
-            // 若导出期间自定义 SAF 目录被删除/卸载/权限失效，直接把已生成的临时成品回退写入系统公共 MediaStore
-            if (docFile == null) {
-                return commitStagedVideoToPublicMediaStore(
-                    context = context,
-                    tempCacheFile = tempCacheFile,
-                    totalOriginalSizeBytes = totalOriginalSizeBytes,
-                    sourceCount = sourceCount,
-                    segments = segments,
-                    actualMode = actualMode,
-                    outputFileName = outputFileName,
-                    startClockMs = startClockMs,
-                    fallbackNotice = "自定义导出目录已失效，已自动回退保存至系统相册「Movies/$OUTPUT_SUBFOLDER」",
-                    onProgress = onProgress
-                )
-            }
-            createdDocFile = docFile
-
-            val stagedSize = tempCacheFile.length().coerceAtLeast(0L)
-            copyTempFileToMediaStore(
-                context = context,
-                tempFile = tempCacheFile,
-                outputUri = docFile.uri,
-                segmentCount = segments.size,
-                onProgress = onProgress
-            )
-
-            // 拷贝完成后立即删除私有临时中转文件
-            runCatching { tempCacheFile.delete() }
-
-            onProgress(1f, segments.size, segments.size)
-            val finalSize = queryActualStatSize(context, docFile.uri).takeIf { it > 0L } ?: stagedSize
-            val finalName = docFile.name?.takeIf { it.isNotBlank() } ?: outputFileName
-            val treeDisplayPath = AppPreferences.getCustomExportDisplayPath(context)
-                ?: AppPreferences.resolveTreeDisplayPath(context, treeUri)
-            val elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L)
-
-            return ExportResult(
-                outputUri = docFile.uri,
-                displayName = finalName,
-                displayPath = "$treeDisplayPath/$finalName",
-                elapsedMs = elapsedMs,
-                outputSizeBytes = finalSize,
-                originalSizeBytes = totalOriginalSizeBytes,
-                segmentCount = segments.size,
-                sourceVideoCount = sourceCount,
-                exportMode = actualMode
-            )
-        } catch (t: Throwable) {
-            runCatching { createdDocFile?.delete() }
-            throw t
-        } finally {
-            if (tempCacheFile.exists()) {
-                runCatching { tempCacheFile.delete() }
-            }
-        }
-    }
-
-    /**
-     * 将已经生成在 `cacheDir/export_temp` 中的临时成品视频回退写入系统公共 MediaStore（Movies/无损剪辑/），
-     * 拷贝完毕后立即删除临时文件。
-     */
-    @Suppress("DEPRECATION")
-    private suspend fun commitStagedVideoToPublicMediaStore(
-        context: Context,
-        tempCacheFile: File,
-        totalOriginalSizeBytes: Long,
-        sourceCount: Int,
-        segments: List<VideoSegment>,
-        actualMode: ExportMode,
-        outputFileName: String,
-        startClockMs: Long,
-        fallbackNotice: String,
-        onProgress: (Float, Int, Int) -> Unit
-    ): ExportResult {
-        val displayPath = "Movies/$OUTPUT_SUBFOLDER/$outputFileName"
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val relativePath = "${Environment.DIRECTORY_MOVIES}/$OUTPUT_SUBFOLDER"
-            val nowSec = System.currentTimeMillis() / 1000L
-            val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, outputFileName)
-                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
-                put(MediaStore.Video.Media.DATE_ADDED, nowSec)
-                put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
-            val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            val outputUri = resolver.insert(collection, values)
-                ?: throw IOException("无法在系统相册目录 Movies/$OUTPUT_SUBFOLDER 创建输出文件")
-            try {
-                val stagedSize = tempCacheFile.length().coerceAtLeast(0L)
-                copyTempFileToMediaStore(context, tempCacheFile, outputUri, segments.size, onProgress)
-                runCatching { tempCacheFile.delete() }
-
-                val actualSizeBytes = queryActualStatSize(context, outputUri).takeIf { it > 0L } ?: stagedSize
-                val estimatedDurMs = segments.sumOf { it.durationMs }.coerceAtLeast(1L)
-                val actualDurationMs = readActualDurationMs(context, outputUri, estimatedDurMs)
-                val finishSec = System.currentTimeMillis() / 1000L
-                val doneValues = ContentValues().apply {
-                    put(MediaStore.Video.Media.IS_PENDING, 0)
-                    put(MediaStore.Video.Media.DATE_MODIFIED, finishSec)
-                    if (actualSizeBytes > 0L) put(MediaStore.Video.Media.SIZE, actualSizeBytes)
-                    if (actualDurationMs > 0L) put(MediaStore.Video.Media.DURATION, actualDurationMs)
-                }
-                resolver.update(outputUri, doneValues, null, null)
-                onProgress(1f, segments.size, segments.size)
-
-                return ExportResult(
-                    outputUri = outputUri,
-                    displayName = outputFileName,
-                    displayPath = displayPath,
-                    elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
-                    outputSizeBytes = actualSizeBytes,
-                    originalSizeBytes = totalOriginalSizeBytes,
-                    segmentCount = segments.size,
-                    sourceVideoCount = sourceCount,
-                    exportMode = actualMode,
-                    fallbackNotice = fallbackNotice
-                )
-            } catch (t: Throwable) {
-                runCatching { resolver.delete(outputUri, null, null) }
-                throw t
-            }
-        } else {
-            val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-            val outputDir = File(moviesDir, OUTPUT_SUBFOLDER)
-            if (!outputDir.exists() && !outputDir.mkdirs()) {
-                throw IOException("无法创建输出目录: ${outputDir.absolutePath}")
-            }
-            val outputFile = File(outputDir, outputFileName)
-            try {
-                tempCacheFile.copyTo(outputFile, overwrite = true)
-                runCatching { tempCacheFile.delete() }
-                val scannedUri = withTimeoutOrNull(3_000L) {
-                    suspendCancellableCoroutine<Uri?> { cont ->
-                        MediaScannerConnection.scanFile(
-                            context,
-                            arrayOf(outputFile.absolutePath),
-                            arrayOf("video/mp4")
-                        ) { _, uri ->
-                            if (cont.isActive) cont.resume(uri)
-                        }
-                    }
-                }
-                onProgress(1f, segments.size, segments.size)
-                return ExportResult(
-                    outputUri = scannedUri ?: Uri.fromFile(outputFile),
-                    displayName = outputFileName,
-                    displayPath = displayPath,
-                    elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
-                    outputSizeBytes = outputFile.length(),
-                    originalSizeBytes = totalOriginalSizeBytes,
-                    segmentCount = segments.size,
-                    sourceVideoCount = sourceCount,
-                    exportMode = actualMode,
-                    fallbackNotice = fallbackNotice
-                )
-            } catch (t: Throwable) {
-                runCatching { if (outputFile.exists()) outputFile.delete() }
-                throw t
-            }
         }
     }
 
@@ -689,27 +349,52 @@ object MediaStoreExporter {
         extraRotationDegrees: Int,
         hdrToSdr: Boolean,
         outputFileName: String,
-        displayPath: String,
+        targetRelativePath: String,
         startClockMs: Long,
         onModeResolved: (ExportMode) -> Unit,
         onProgress: (Float, Int, Int) -> Unit
     ): ExportResult {
         val resolver = context.contentResolver
-        val relativePath = "${Environment.DIRECTORY_MOVIES}/$OUTPUT_SUBFOLDER"
+        val normalizedRelPath = AppPreferences.normalizeWritableRelativePath(targetRelativePath)
+            ?: "${Environment.DIRECTORY_MOVIES}/$OUTPUT_SUBFOLDER/"
+        val fallbackRootPath = "${Environment.DIRECTORY_MOVIES}/"
         val nowSec = System.currentTimeMillis() / 1000L
+        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
 
-        val values = ContentValues().apply {
+        var effectiveRelativePath = normalizedRelPath
+        var fallbackNotice: String? = null
+
+        fun buildInsertValues(relPath: String): ContentValues = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, outputFileName)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            put(MediaStore.Video.Media.RELATIVE_PATH, relativePath)
+            put(MediaStore.Video.Media.RELATIVE_PATH, relPath)
             put(MediaStore.Video.Media.DATE_ADDED, nowSec)
             put(MediaStore.Video.Media.DATE_MODIFIED, nowSec)
             put(MediaStore.Video.Media.IS_PENDING, 1)
         }
 
-        val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        val outputUri = resolver.insert(collection, values)
-            ?: throw IOException("无法在系统相册目录 Movies/$OUTPUT_SUBFOLDER 创建输出文件")
+        val outputUri = try {
+            resolver.insert(collection, buildInsertValues(effectiveRelativePath))
+        } catch (e: IllegalArgumentException) {
+            CrashLogger.recordNonFatal("MediaStoreInsert_RelPath", e)
+            if (!effectiveRelativePath.equals(fallbackRootPath, ignoreCase = true)) {
+                effectiveRelativePath = fallbackRootPath
+                fallbackNotice = "所选相册路径暂不兼容，已自动回退保存至「Movies/」"
+                resolver.insert(collection, buildInsertValues(effectiveRelativePath))
+            } else {
+                throw e
+            }
+        } ?: run {
+            if (!effectiveRelativePath.equals(fallbackRootPath, ignoreCase = true)) {
+                effectiveRelativePath = fallbackRootPath
+                fallbackNotice = "所选相册路径暂不兼容，已自动回退保存至「Movies/」"
+                resolver.insert(collection, buildInsertValues(effectiveRelativePath))
+            } else {
+                null
+            }
+        } ?: throw IOException("无法在系统相册目录 $effectiveRelativePath 创建输出文件")
+
+        val finalDisplayPath = "${effectiveRelativePath.trimEnd('/')}/$outputFileName"
 
         val estimatedOutputBytes = segments.sumOf { it.estimatedBytes }.coerceAtLeast(1024L * 1024L)
         val usableCacheBytes = runCatching { context.cacheDir.usableSpace }.getOrDefault(0L)
@@ -852,13 +537,14 @@ object MediaStoreExporter {
             return ExportResult(
                 outputUri = outputUri,
                 displayName = outputFileName,
-                displayPath = displayPath,
+                displayPath = finalDisplayPath,
                 elapsedMs = elapsedMs,
                 outputSizeBytes = finalSize,
                 originalSizeBytes = totalOriginalSizeBytes,
                 segmentCount = segments.size,
                 sourceVideoCount = sourceCount,
-                exportMode = actualMode
+                exportMode = actualMode,
+                fallbackNotice = fallbackNotice
             )
         } catch (t: Throwable) {
             runCatching { resolver.delete(outputUri, null, null) }
@@ -915,16 +601,26 @@ object MediaStoreExporter {
         extraRotationDegrees: Int,
         hdrToSdr: Boolean,
         outputFileName: String,
-        displayPath: String,
+        targetRelativePath: String,
         startClockMs: Long,
         onModeResolved: (ExportMode) -> Unit,
         onProgress: (Float, Int, Int) -> Unit
     ): ExportResult {
-        val moviesDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
-        val outputDir = File(moviesDir, OUTPUT_SUBFOLDER)
+        val normalizedRel = AppPreferences.normalizeWritableRelativePath(targetRelativePath)
+            ?: "${Environment.DIRECTORY_MOVIES}/$OUTPUT_SUBFOLDER/"
+        val parts = normalizedRel.trim('/').split('/').filter { it.isNotBlank() }
+        val rootType = if (parts.firstOrNull().equals(Environment.DIRECTORY_DCIM, ignoreCase = true)) {
+            Environment.DIRECTORY_DCIM
+        } else {
+            Environment.DIRECTORY_MOVIES
+        }
+        val baseDir = Environment.getExternalStoragePublicDirectory(rootType)
+        val subPath = parts.drop(1).joinToString(File.separator)
+        val outputDir = if (subPath.isNotBlank()) File(baseDir, subPath) else baseDir
         if (!outputDir.exists() && !outputDir.mkdirs()) {
             throw IOException("无法创建输出目录: ${outputDir.absolutePath}")
         }
+        val displayPath = "${normalizedRel.trimEnd('/')}/$outputFileName"
         val outputFile = File(outputDir, outputFileName)
         var actualMode = initialMode
 

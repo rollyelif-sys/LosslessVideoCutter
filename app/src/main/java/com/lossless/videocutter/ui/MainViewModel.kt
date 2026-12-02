@@ -11,11 +11,13 @@ import com.lossless.videocutter.engine.EditorDraftStore
 import com.lossless.videocutter.engine.ExportQueueManager
 import com.lossless.videocutter.engine.ExportTempCleaner
 import com.lossless.videocutter.engine.KeyframeIndexCache
+import com.lossless.videocutter.engine.LocalVideoRepository
 import com.lossless.videocutter.engine.LosslessVideoTrimmer
 import com.lossless.videocutter.engine.MediaStoreExporter
 import com.lossless.videocutter.engine.ValidatedEditorDraft
 import com.lossless.videocutter.engine.VideoMetadataReader
 import com.lossless.videocutter.engine.VideoThumbnailExtractor
+import com.lossless.videocutter.engine.WritableVideoAlbum
 import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
@@ -82,7 +84,12 @@ data class MainUiState(
     val showExportQueueSheet: Boolean = false,
     val showSpecOutlierSheet: Boolean = false,
     val showSettingsSheet: Boolean = false,
-    val customExportDisplayPath: String? = null,
+    val showAlbumPickerSheet: Boolean = false,
+    val writableAlbums: List<WritableVideoAlbum> = emptyList(),
+    val isLoadingAlbums: Boolean = false,
+    val exportAlbumDisplayName: String = AppPreferences.DEFAULT_EXPORT_ALBUM_NAME,
+    val exportAlbumRelativePath: String = AppPreferences.DEFAULT_EXPORT_ALBUM_REL_PATH,
+    val isCustomExportAlbum: Boolean = false,
     val autoCleanOnExit: Boolean = false,
     val autoCleanSourceAfterExport: Boolean = false,
     val hdrToSdrEnabled: Boolean = false,
@@ -234,7 +241,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _uiState.update {
             it.copy(
-                customExportDisplayPath = AppPreferences.getCustomExportDisplayPath(initApp),
+                exportAlbumDisplayName = AppPreferences.getExportAlbumDisplayName(initApp),
+                exportAlbumRelativePath = AppPreferences.getExportAlbumRelativePath(initApp),
+                isCustomExportAlbum = AppPreferences.isUsingCustomExportAlbum(initApp),
                 autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(initApp),
                 autoCleanSourceAfterExport = AppPreferences.isAutoCleanSourceAfterExportEnabled(initApp),
                 hdrToSdrEnabled = AppPreferences.isHdrToSdrEnabled(initApp),
@@ -885,12 +894,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val app = getApplication<Application>()
-        val hasCustomSafDir = AppPreferences.getCustomExportTreeUri(app) != null
         val precheck = DeviceHealthMonitor.checkStorageBeforeEnqueue(
             context = app,
             newEstimatedBytes = state.estimatedOutputBytes,
             activePendingEstimatedBytes = ExportQueueManager.getActivePendingEstimatedBytes(),
-            requiresCacheStaging = hasCustomSafDir || ExportQueueManager.hasActiveTranscodeTasks()
+            requiresCacheStaging = ExportQueueManager.hasActiveTranscodeTasks()
         )
         if (!precheck.passed) {
             _uiState.update { it.copy(storagePrecheckAlert = precheck) }
@@ -1396,12 +1404,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val totalNewEstimatedBytes = analysis.groups.sumOf { group ->
             group.segments.sumOf { it.estimatedBytes }
         }
-        val hasCustomSafDir = AppPreferences.getCustomExportTreeUri(app) != null
         val precheck = DeviceHealthMonitor.checkStorageBeforeEnqueue(
             context = app,
             newEstimatedBytes = totalNewEstimatedBytes,
             activePendingEstimatedBytes = ExportQueueManager.getActivePendingEstimatedBytes(),
-            requiresCacheStaging = hasCustomSafDir || ExportQueueManager.hasActiveTranscodeTasks()
+            requiresCacheStaging = ExportQueueManager.hasActiveTranscodeTasks()
         )
         if (!precheck.passed) {
             _uiState.update {
@@ -1467,9 +1474,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val app = getApplication<Application>()
-        val hasCustomSafDir = AppPreferences.getCustomExportTreeUri(app) != null
-        val requiresCacheStaging = hasCustomSafDir ||
-            state.exportMode == ExportMode.COMPATIBLE_TRANSCODE ||
+        val requiresCacheStaging = state.exportMode == ExportMode.COMPATIBLE_TRANSCODE ||
             ExportQueueManager.hasActiveTranscodeTasks()
         val precheck = DeviceHealthMonitor.checkStorageBeforeEnqueue(
             context = app,
@@ -1654,7 +1659,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 showSettingsSheet = true,
-                customExportDisplayPath = AppPreferences.getCustomExportDisplayPath(app),
+                exportAlbumDisplayName = AppPreferences.getExportAlbumDisplayName(app),
+                exportAlbumRelativePath = AppPreferences.getExportAlbumRelativePath(app),
+                isCustomExportAlbum = AppPreferences.isUsingCustomExportAlbum(app),
                 autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(app),
                 autoCleanSourceAfterExport = AppPreferences.isAutoCleanSourceAfterExportEnabled(app),
                 hdrToSdrEnabled = AppPreferences.isHdrToSdrEnabled(app)
@@ -1667,31 +1674,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(showSettingsSheet = false) }
     }
 
+    fun openExportAlbumPickerSheet() {
+        _uiState.update {
+            it.copy(
+                showSettingsSheet = false,
+                showAlbumPickerSheet = true,
+                isLoadingAlbums = true
+            )
+        }
+        viewModelScope.launch(vmExceptionHandler) {
+            val albums = LocalVideoRepository.queryWritableVideoAlbums(getApplication())
+            _uiState.update {
+                it.copy(
+                    writableAlbums = albums,
+                    isLoadingAlbums = false
+                )
+            }
+        }
+    }
+
+    fun closeExportAlbumPickerSheet() {
+        _uiState.update { it.copy(showAlbumPickerSheet = false) }
+    }
+
+    fun selectExportAlbum(displayName: String, relativePath: String) {
+        val app = getApplication<Application>()
+        val (savedName, savedPath) = AppPreferences.setExportAlbum(app, displayName, relativePath)
+        _uiState.update {
+            it.copy(
+                showAlbumPickerSheet = false,
+                exportAlbumDisplayName = savedName,
+                exportAlbumRelativePath = savedPath,
+                isCustomExportAlbum = AppPreferences.isUsingCustomExportAlbum(app),
+                toastMessage = "已切换导出相册：$savedName"
+            )
+        }
+    }
+
+    fun createAndSelectExportAlbum(baseDir: String, rawAlbumName: String) {
+        val cleanName = AppPreferences.sanitizeAlbumName(rawAlbumName)
+        if (cleanName.isEmpty()) {
+            _uiState.update { it.copy(toastMessage = "请输入有效的相册名称") }
+            return
+        }
+        val relPath = "$baseDir/$cleanName/"
+        val displayName = "$baseDir / $cleanName"
+        selectExportAlbum(displayName, relPath)
+    }
+
+    fun resetExportAlbumToDefault() {
+        val app = getApplication<Application>()
+        AppPreferences.resetExportAlbumToDefault(app)
+        _uiState.update {
+            it.copy(
+                showAlbumPickerSheet = false,
+                exportAlbumDisplayName = AppPreferences.DEFAULT_EXPORT_ALBUM_NAME,
+                exportAlbumRelativePath = AppPreferences.DEFAULT_EXPORT_ALBUM_REL_PATH,
+                isCustomExportAlbum = false,
+                toastMessage = "已恢复默认导出相册：${AppPreferences.DEFAULT_EXPORT_ALBUM_NAME}"
+            )
+        }
+    }
+
     private fun refreshPrivateCacheSize() {
         viewModelScope.launch {
             val bytes = ExportTempCleaner.calculateTotalPrivateCacheBytes(getApplication())
             _uiState.update { it.copy(privateCacheSizeBytes = bytes) }
-        }
-    }
-
-    fun onCustomExportFolderSelected(treeUri: Uri) {
-        val app = getApplication<Application>()
-        val displayPath = AppPreferences.setCustomExportTree(app, treeUri)
-        _uiState.update {
-            it.copy(
-                customExportDisplayPath = displayPath,
-                toastMessage = "已设置独立导出目录：$displayPath"
-            )
-        }
-    }
-
-    fun resetExportFolderToDefault() {
-        AppPreferences.clearCustomExportTree(getApplication())
-        _uiState.update {
-            it.copy(
-                customExportDisplayPath = null,
-                toastMessage = "已恢复默认导出位置：Movies/无损剪辑"
-            )
         }
     }
 

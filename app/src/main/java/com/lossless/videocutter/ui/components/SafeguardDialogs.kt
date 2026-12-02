@@ -1,15 +1,23 @@
 package com.lossless.videocutter.ui.components
 
+import android.graphics.Bitmap
+import android.os.Environment
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -18,26 +26,39 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.lossless.videocutter.engine.LocalVideoRepository
 import com.lossless.videocutter.engine.ValidatedEditorDraft
+import com.lossless.videocutter.engine.WritableVideoAlbum
 import com.lossless.videocutter.model.SpecAnalysisResult
 import com.lossless.videocutter.model.SpecGroupItem
 import com.lossless.videocutter.model.StoragePrecheckResult
@@ -372,14 +393,16 @@ fun LegacyDeleteSourceConfirmDialog(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsBottomSheet(
-    customExportDisplayPath: String?,
+    exportAlbumDisplayName: String,
+    exportAlbumRelativePath: String,
+    isCustomExportAlbum: Boolean,
     privateCacheSizeBytes: Long,
     isCleaningCache: Boolean,
     autoCleanOnExit: Boolean,
     autoCleanSourceAfterExport: Boolean,
     hdrToSdrEnabled: Boolean,
-    onPickCustomExportFolder: () -> Unit,
-    onResetDefaultExportFolder: () -> Unit,
+    onOpenExportAlbumPicker: () -> Unit,
+    onResetDefaultExportAlbum: () -> Unit,
     onCleanCachesAndRecords: () -> Unit,
     onToggleAutoCleanOnExit: (Boolean) -> Unit,
     onToggleAutoCleanSourceAfterExport: (Boolean) -> Unit,
@@ -411,7 +434,7 @@ fun SettingsBottomSheet(
                 color = MaterialTheme.colorScheme.onSurface
             )
 
-            // 1. 视频导出位置
+            // 1. 视频导出相册（直接写入系统公共相册 Movies/ 或 DCIM/，卸载 App 不丢成品）
             Surface(
                 shape = RoundedCornerShape(14.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -424,20 +447,19 @@ fun SettingsBottomSheet(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "视频导出位置",
+                        text = "视频导出相册",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = customExportDisplayPath?.let { "独立文件夹 · $it" }
-                            ?: AppPreferences.DEFAULT_EXPORT_DISPLAY_LABEL,
+                        text = exportAlbumDisplayName,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "导出成品直接写入公共目录或您选定的独立文件夹，与 App 沙盒彻底解绑，卸载或移动 App 不会丢失视频。",
+                        text = "保存路径：$exportAlbumRelativePath（导出后立即刷新系统图库，卸载 App 不会丢失成品）",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -446,26 +468,26 @@ fun SettingsBottomSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Button(
-                            onClick = onPickCustomExportFolder,
+                            onClick = onOpenExportAlbumPicker,
                             shape = RoundedCornerShape(10.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1.2f)
                         ) {
                             Text(
-                                text = "选择独立文件夹",
+                                text = "选择 / 新建相册",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold
                             )
                         }
-                        if (customExportDisplayPath != null) {
+                        if (isCustomExportAlbum) {
                             OutlinedButton(
-                                onClick = onResetDefaultExportFolder,
+                                onClick = onResetDefaultExportAlbum,
                                 shape = RoundedCornerShape(10.dp),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Text(
-                                    text = "恢复默认相册目录",
+                                    text = "恢复默认相册",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
@@ -697,6 +719,350 @@ fun CrashReportDialog(
                 TextButton(onClick = onDismiss) {
                     Text("关闭")
                 }
+            }
+        }
+    )
+}
+
+/**
+ * 「选择导出相册」底部抽屉（ModalBottomSheet）：
+ * - 展示本机 MediaStore.Video 允许直接写入的 Movies/ 与 DCIM/ 相册列表（含封面、相册名、视频数、相对路径）；
+ * - 顶部支持「+ 新建相册」（可选 Movies 或 DCIM 基准目录）与「恢复默认相册」。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ExportAlbumPickerBottomSheet(
+    albums: List<WritableVideoAlbum>,
+    isLoading: Boolean,
+    selectedRelativePath: String,
+    onSelectAlbum: (displayName: String, relativePath: String) -> Unit,
+    onCreateNewAlbum: (baseDir: String, albumName: String) -> Unit,
+    onResetDefaultAlbum: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var showCreateDialog by remember { mutableStateOf(false) }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        containerColor = MaterialTheme.colorScheme.surface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "选择视频导出相册",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "仅列出系统允许直接写入的 Movies / DCIM 相册",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Button(
+                    onClick = { showCreateDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "+ 新建相册",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            // 恢复默认相册快捷入口
+            val isDefaultSelected = selectedRelativePath.equals(
+                AppPreferences.DEFAULT_EXPORT_ALBUM_REL_PATH,
+                ignoreCase = true
+            )
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (isDefaultSelected) Color(0xFF14532D) else MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onResetDefaultAlbum)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "默认相册 · ${AppPreferences.DEFAULT_EXPORT_ALBUM_NAME}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isDefaultSelected) Color(0xFF4ADE80) else MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = AppPreferences.DEFAULT_EXPORT_ALBUM_REL_PATH,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isDefaultSelected) Color(0xFFBBF7D0) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = if (isDefaultSelected) "✓ 当前已选" else "恢复默认",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isDefaultSelected) Color(0xFF4ADE80) else MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+
+            if (isLoading) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = "正在扫描本机视频相册…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else if (albums.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 28.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "暂未扫描到 Movies / DCIM 下的已有视频相册，可直接使用默认相册或点击右上角「+ 新建相册」",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(albums, key = { it.relativePath.lowercase() }) { album ->
+                        val isSelected = selectedRelativePath.equals(album.relativePath, ignoreCase = true)
+                        WritableAlbumRow(
+                            album = album,
+                            isSelected = isSelected,
+                            onClick = { onSelectAlbum(album.displayLabel, album.relativePath) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showCreateDialog) {
+        CreateExportAlbumDialog(
+            onConfirm = { baseDir, cleanName ->
+                showCreateDialog = false
+                onCreateNewAlbum(baseDir, cleanName)
+            },
+            onDismiss = { showCreateDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun WritableAlbumRow(
+    album: WritableVideoAlbum,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    val context = LocalContext.current
+    val thumbBmp by produceState<Bitmap?>(
+        initialValue = LocalVideoRepository.getCachedThumbnail(album.coverVideoId),
+        key1 = album.coverVideoId,
+        key2 = album.coverUri
+    ) {
+        if (value == null) {
+            value = LocalVideoRepository.loadVideoThumbnail(context, album.coverVideoId, album.coverUri)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (isSelected) Color(0xFF0C4A6E) else MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(width = 60.dp, height = 46.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF0F172A)),
+                contentAlignment = Alignment.Center
+            ) {
+                val bmp = thumbBmp
+                if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Text(
+                        text = "🎬",
+                        fontSize = 18.sp
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = album.albumName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isSelected) Color(0xFF7DD3FC) else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${album.relativePath} · ${album.videoCount} 个视频",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isSelected) Color(0xFFBAE6FD) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (isSelected) {
+                Text(
+                    text = "✓ 已选",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF38BDF8)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CreateExportAlbumDialog(
+    onConfirm: (baseDir: String, albumName: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var rawName by remember { mutableStateOf("") }
+    var selectedBaseDir by remember { mutableStateOf(Environment.DIRECTORY_MOVIES) }
+    val sanitized = AppPreferences.sanitizeAlbumName(rawName)
+    val previewPath = if (sanitized.isNotEmpty()) "$selectedBaseDir/$sanitized/" else "$selectedBaseDir/<相册名>/"
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(18.dp),
+        title = { Text("新建视频导出相册", fontWeight = FontWeight.Bold) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = rawName,
+                    onValueChange = { rawName = it.take(40) },
+                    label = { Text("相册名称") },
+                    placeholder = { Text("例如：旅行Vlog、生活剪辑") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val isMovies = selectedBaseDir == Environment.DIRECTORY_MOVIES
+                    FilledTonalButton(
+                        onClick = { selectedBaseDir = Environment.DIRECTORY_MOVIES },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (isMovies) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (isMovies) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (isMovies) "✓ Movies (推荐)" else "Movies",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    FilledTonalButton(
+                        onClick = { selectedBaseDir = Environment.DIRECTORY_DCIM },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = if (!isMovies) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            contentColor = if (!isMovies) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = if (!isMovies) "✓ DCIM" else "DCIM",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Text(
+                    text = "将保存至：$previewPath",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(selectedBaseDir, sanitized) },
+                enabled = sanitized.isNotEmpty(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("确定并选中", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
             }
         }
     )
