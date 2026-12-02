@@ -12,18 +12,18 @@ android {
         applicationId = "com.lossless.videocutter"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.9.1"
+        versionCode = 13
+        versionName = "1.9.2"
 
         ndk {
             abiFilters += "arm64-v8a"
         }
     }
 
-    val releaseStoreFilePath = System.getenv("RELEASE_STORE_FILE")
-    val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")
-    val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")
-    val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+    val releaseStoreFilePath = System.getenv("RELEASE_STORE_FILE")?.trim()
+    val releaseStorePassword = System.getenv("RELEASE_STORE_PASSWORD")?.trim()
+    val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")?.trim()
+    val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")?.trim()
     val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
         file(releaseStoreFilePath).exists() &&
         !releaseStorePassword.isNullOrBlank() &&
