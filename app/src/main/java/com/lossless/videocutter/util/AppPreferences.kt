@@ -16,6 +16,7 @@ object AppPreferences {
     private const val KEY_CUSTOM_EXPORT_TREE_URI = "custom_export_tree_uri"
     private const val KEY_CUSTOM_EXPORT_DISPLAY_PATH = "custom_export_display_path"
     private const val KEY_AUTO_CLEAN_ON_EXIT = "auto_clean_on_exit"
+    private const val KEY_HDR_TO_SDR_ENABLED = "hdr_to_sdr_enabled"
 
     const val DEFAULT_EXPORT_DISPLAY_LABEL = "系统相册 · Movies/无损剪辑"
 
@@ -55,6 +56,16 @@ object AppPreferences {
     fun setAutoCleanOnExitEnabled(context: Context, enabled: Boolean) {
         prefs(context).edit()
             .putBoolean(KEY_AUTO_CLEAN_ON_EXIT, enabled)
+            .apply()
+    }
+
+    fun isHdrToSdrEnabled(context: Context): Boolean {
+        return prefs(context).getBoolean(KEY_HDR_TO_SDR_ENABLED, false)
+    }
+
+    fun setHdrToSdrEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit()
+            .putBoolean(KEY_HDR_TO_SDR_ENABLED, enabled)
             .apply()
     }
 

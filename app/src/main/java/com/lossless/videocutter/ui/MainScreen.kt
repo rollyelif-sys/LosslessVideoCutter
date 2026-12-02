@@ -57,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -76,6 +77,7 @@ import androidx.media3.exoplayer.ScrubbingModeParameters
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.PlayerView
 import com.lossless.videocutter.engine.ExportQueueManager
+import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.ui.components.CoverPreviewDialog
@@ -538,6 +540,8 @@ fun MainScreen(
                 deletedDurationMs = uiState.deletedDurationMs,
                 estimatedOutputBytes = uiState.estimatedOutputBytes,
                 hasCover = uiState.coverKeyframeUs != null,
+                isMuted = uiState.isMuted,
+                extraRotationDegrees = uiState.extraRotationDegrees,
                 isCapturingCover = uiState.isCapturingCover,
                 canSplit = uiState.canSplit,
                 canDelete = uiState.canDelete,
@@ -704,8 +708,30 @@ fun MainScreen(
                                     view.player = exoPlayer
                                 }
                             },
-                            modifier = Modifier.matchParentSize()
+                            modifier = Modifier
+                                .matchParentSize()
+                                .graphicsLayer {
+                                    rotationZ = uiState.extraRotationDegrees.toFloat()
+                                }
                         )
+
+                        if (uiState.extraRotationDegrees != 0) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color.Black.copy(alpha = 0.65f),
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(8.dp)
+                            ) {
+                                Text(
+                                    text = "↻ 无损旋转 +${uiState.extraRotationDegrees}°",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF38BDF8),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
 
                     // 2.5 独立主进度条（lambda 隔离高频重组 + Media3 Scrubbing 模式丝滑拖动）
@@ -786,6 +812,38 @@ fun MainScreen(
                                 enabled = true,
                                 onClick = viewModel::zoomIn
                             )
+                        }
+                    }
+
+                    // 3.5 无损实用工具条（无损旋转 90° / 当前帧原画截图 / 提取纯音频 .m4a / 每段独立导出）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val rotLabel = if (uiState.extraRotationDegrees == 0) {
+                            "↻ 旋转90°"
+                        } else {
+                            "↻ +${uiState.extraRotationDegrees}°"
+                        }
+                        NudgeChip(rotLabel, Modifier.weight(1f)) {
+                            viewModel.rotateVideoClockwise90()
+                        }
+                        NudgeChip(
+                            label = if (uiState.isCapturingSnapshot) "截图中…" else "原画截图",
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            exoPlayer.pause()
+                            val curMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
+                            viewModel.captureOriginalFrameSnapshot(curMs)
+                        }
+                        NudgeChip("提取音频", Modifier.weight(1f)) {
+                            viewModel.enqueueAudioOnlyExport()
+                        }
+                        if (uiState.segments.size >= 2) {
+                            NudgeChip("独立导${uiState.segments.size}段", Modifier.weight(1.1f)) {
+                                viewModel.enqueueSeparateSegmentsExport()
+                            }
                         }
                     }
 
@@ -908,6 +966,7 @@ fun MainScreen(
                             val curMs = if (isScrubbing) scrubbingPositionMs else uiState.editedPositionMs
                             uiState.computeLosslessSyncHint(curMs)
                         },
+                        keyframesByUri = uiState.keyframesByUri,
                         dpPerSecond = uiState.dpPerSecond,
                         onDpPerSecondChange = viewModel::setDpPerSecond,
                         onSelectSegment = { segId ->
@@ -1023,15 +1082,16 @@ fun MainScreen(
             onClearFinishedTasks = viewModel::clearFinishedExportTasks,
             onPlayOutput = { result ->
                 exoPlayer.pause()
+                val mime = if (result.exportAction == ExportAction.AUDIO_ONLY_M4A) "audio/mp4" else "video/mp4"
                 val playIntent = Intent(Intent.ACTION_VIEW).apply {
-                    setDataAndType(result.outputUri, "video/mp4")
+                    setDataAndType(result.outputUri, mime)
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
                 val launched = runCatching {
                     context.startActivity(Intent.createChooser(playIntent, "选择播放器播放"))
                 }.isSuccess
                 if (!launched) {
-                    Toast.makeText(context, "未找到可用的视频播放器，请到系统相册查看", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "未找到可用的媒体播放器，请到文件管理查看", Toast.LENGTH_SHORT).show()
                 }
             },
             onCleanSourceVideos = { task ->
@@ -1086,10 +1146,12 @@ fun MainScreen(
             privateCacheSizeBytes = uiState.privateCacheSizeBytes,
             isCleaningCache = uiState.isCleaningCache,
             autoCleanOnExit = uiState.autoCleanOnExit,
+            hdrToSdrEnabled = uiState.hdrToSdrEnabled,
             onPickCustomExportFolder = { openExportTreeLauncher.launch(null) },
             onResetDefaultExportFolder = viewModel::resetExportFolderToDefault,
             onCleanCachesAndRecords = viewModel::cleanAllCachesAndRecords,
             onToggleAutoCleanOnExit = viewModel::setAutoCleanOnExit,
+            onToggleHdrToSdr = viewModel::setHdrToSdrEnabled,
             onDismiss = viewModel::closeSettingsSheet
         )
     }

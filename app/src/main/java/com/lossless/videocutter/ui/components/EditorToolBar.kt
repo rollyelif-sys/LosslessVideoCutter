@@ -36,6 +36,8 @@ fun EditorToolBar(
     deletedDurationMs: Long,
     estimatedOutputBytes: Long,
     hasCover: Boolean,
+    isMuted: Boolean = false,
+    extraRotationDegrees: Int = 0,
     isCapturingCover: Boolean,
     canSplit: Boolean,
     canDelete: Boolean,
@@ -237,7 +239,9 @@ fun EditorToolBar(
                 )
             ) {
                 val coverTag = if (hasCover && exportMode != ExportMode.COMPATIBLE_TRANSCODE) " + 封面" else ""
-                val suffix = if (hasVideo && segmentCount > 0) "（合并 $segmentCount 段$coverTag）" else ""
+                val muteTag = if (isMuted) " · 静音" else ""
+                val rotTag = if (extraRotationDegrees != 0) " · ↻${extraRotationDegrees}°" else ""
+                val suffix = if (hasVideo && segmentCount > 0) "（合并 $segmentCount 段$coverTag$muteTag$rotTag）" else ""
                 val actionTitle = if (exportMode == ExportMode.COMPATIBLE_TRANSCODE) {
                     "开始兼容合并导出"
                 } else {

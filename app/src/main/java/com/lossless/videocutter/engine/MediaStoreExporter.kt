@@ -2,6 +2,8 @@ package com.lossless.videocutter.engine
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -11,6 +13,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
+import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportResult
 import com.lossless.videocutter.model.VideoInfo
@@ -46,6 +49,9 @@ object MediaStoreExporter {
         customFileSuffix: String? = null,
         coverSourceUri: Uri? = null,
         coverKeyframeUs: Long? = null,
+        muteAudio: Boolean = false,
+        extraRotationDegrees: Int = 0,
+        exportAction: ExportAction = ExportAction.VIDEO_MP4,
         onModeResolved: (ExportMode) -> Unit = {},
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ): ExportResult = withContext(Dispatchers.IO) {
@@ -54,12 +60,30 @@ object MediaStoreExporter {
             throw IllegalArgumentException("请先添加至少一个有效的保留片段")
         }
 
+        val sourceCount = normalized.map { it.sourceUri }.distinct().size
+        val startClockMs = SystemClock.elapsedRealtime()
+
+        // 纯音频无损提取路径（导出 .m4a 至 Music/无损剪辑 或自定义 SAF 目录）
+        if (exportAction == ExportAction.AUDIO_ONLY_M4A) {
+            onModeResolved(ExportMode.LOSSLESS_DIRECT)
+            return@withContext exportAudioOnlyM4a(
+                context = context,
+                taskId = taskId,
+                primaryVideoInfo = primaryVideoInfo,
+                totalOriginalSizeBytes = totalOriginalSizeBytes,
+                sourceCount = sourceCount,
+                segments = normalized,
+                customFileSuffix = customFileSuffix,
+                startClockMs = startClockMs,
+                onProgress = onProgress
+            )
+        }
+
         // 执行任务前轻量扫描任务快照中所有源视频，自动决定双引擎路由（无损直拷 vs 兼容硬件转码合并）
         val (resolvedMode, sourceInfos) = VideoMetadataReader.scanSourcesForExport(context, normalized)
         onModeResolved(resolvedMode)
 
-        val sourceCount = normalized.map { it.sourceUri }.distinct().size
-        val startClockMs = SystemClock.elapsedRealtime()
+        val hdrToSdr = AppPreferences.isHdrToSdrEnabled(context)
         val outputFileName = buildOutputFileName(
             originalName = primaryVideoInfo.displayName,
             sourceCount = sourceCount,
@@ -84,6 +108,9 @@ object MediaStoreExporter {
                     initialMode = resolvedMode,
                     coverSourceUri = coverSourceUri,
                     coverKeyframeUs = coverKeyframeUs,
+                    muteAudio = muteAudio,
+                    extraRotationDegrees = extraRotationDegrees,
+                    hdrToSdr = hdrToSdr,
                     outputFileName = outputFileName,
                     startClockMs = startClockMs,
                     onModeResolved = onModeResolved,
@@ -105,6 +132,9 @@ object MediaStoreExporter {
                 initialMode = resolvedMode,
                 coverSourceUri = coverSourceUri,
                 coverKeyframeUs = coverKeyframeUs,
+                muteAudio = muteAudio,
+                extraRotationDegrees = extraRotationDegrees,
+                hdrToSdr = hdrToSdr,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
                 startClockMs = startClockMs,
@@ -121,6 +151,9 @@ object MediaStoreExporter {
                 initialMode = resolvedMode,
                 coverSourceUri = coverSourceUri,
                 coverKeyframeUs = coverKeyframeUs,
+                muteAudio = muteAudio,
+                extraRotationDegrees = extraRotationDegrees,
+                hdrToSdr = hdrToSdr,
                 outputFileName = outputFileName,
                 displayPath = displayPath,
                 startClockMs = startClockMs,
@@ -132,6 +165,259 @@ object MediaStoreExporter {
             mediaStoreResult.copy(fallbackNotice = fallbackNotice)
         } else {
             mediaStoreResult
+        }
+    }
+
+    /**
+     * 当前帧原画截图（原始分辨率无缩放，JPEG 95% 保存至自定义 SAF 目录或相册 Pictures/无损剪辑/）。
+     */
+    suspend fun saveCurrentFrameSnapshot(
+        context: Context,
+        sourceUri: Uri,
+        sourceName: String,
+        sourcePosUs: Long,
+        extraRotationDegrees: Int = 0
+    ): Pair<Uri, String> = withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        var frameBmp: Bitmap? = null
+        var rotatedBmp: Bitmap? = null
+        try {
+            retriever.setDataSource(context, sourceUri)
+            frameBmp = retriever.getFrameAtTime(
+                sourcePosUs.coerceAtLeast(0L),
+                MediaMetadataRetriever.OPTION_CLOSEST
+            ) ?: retriever.getFrameAtTime(
+                sourcePosUs.coerceAtLeast(0L),
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            ) ?: throw IOException("无法截取当前时刻视频帧")
+
+            val rot = ((extraRotationDegrees % 360) + 360) % 360
+            val finalBmp = if (rot != 0) {
+                val matrix = Matrix().apply { postRotate(rot.toFloat()) }
+                Bitmap.createBitmap(frameBmp, 0, 0, frameBmp.width, frameBmp.height, matrix, true)
+                    .also { rotatedBmp = it }
+            } else {
+                frameBmp
+            }
+
+            val base = sourceName.substringBeforeLast('.')
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .trim()
+                .ifEmpty { "视频截图" }
+                .take(32)
+            val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+            val fileName = "${base}_原画截图_${ts}.jpg"
+
+            val customTreeUri = AppPreferences.getCustomExportTreeUri(context)
+            if (customTreeUri != null && AppPreferences.isCustomExportTreeValid(context, customTreeUri)) {
+                val treeDoc = DocumentFile.fromTreeUri(context, customTreeUri)
+                val docFile = treeDoc?.createFile("image/jpeg", fileName.removeSuffix(".jpg"))
+                if (docFile != null) {
+                    context.contentResolver.openOutputStream(docFile.uri, "wt")?.use { out ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                        out.flush()
+                    } ?: throw IOException("无法写入自定义文件夹截图")
+                    val treePath = AppPreferences.getCustomExportDisplayPath(context)
+                        ?: AppPreferences.resolveTreeDisplayPath(context, customTreeUri)
+                    return@withContext docFile.uri to "$treePath/${docFile.name ?: fileName}"
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val relPath = "${Environment.DIRECTORY_PICTURES}/$OUTPUT_SUBFOLDER"
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, relPath)
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+                val outUri = resolver.insert(
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                    values
+                ) ?: throw IOException("无法在系统相册创建截图文件")
+                try {
+                    resolver.openOutputStream(outUri, "wt")?.use { out ->
+                        finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                        out.flush()
+                    } ?: throw IOException("无法写入相册截图流")
+                    resolver.update(
+                        outUri,
+                        ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+                        null,
+                        null
+                    )
+                    return@withContext outUri to "Pictures/$OUTPUT_SUBFOLDER/$fileName"
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(outUri, null, null) }
+                    throw t
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val picDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    OUTPUT_SUBFOLDER
+                )
+                if (!picDir.exists()) picDir.mkdirs()
+                val outFile = File(picDir, fileName)
+                outFile.outputStream().use { out ->
+                    finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                    out.flush()
+                }
+                MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("image/jpeg"), null)
+                return@withContext Uri.fromFile(outFile) to "Pictures/$OUTPUT_SUBFOLDER/$fileName"
+            }
+        } finally {
+            runCatching { retriever.release() }
+            if (rotatedBmp != null && rotatedBmp !== frameBmp) {
+                runCatching { rotatedBmp?.recycle() }
+            }
+            runCatching { frameBmp?.recycle() }
+        }
+    }
+
+    private suspend fun exportAudioOnlyM4a(
+        context: Context,
+        taskId: String,
+        primaryVideoInfo: VideoInfo,
+        totalOriginalSizeBytes: Long,
+        sourceCount: Int,
+        segments: List<VideoSegment>,
+        customFileSuffix: String?,
+        startClockMs: Long,
+        onProgress: (Float, Int, Int) -> Unit
+    ): ExportResult {
+        val baseName = primaryVideoInfo.displayName
+            .substringBeforeLast('.')
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .trim()
+            .ifEmpty { "音频" }
+            .take(36)
+        val suffix = customFileSuffix?.replace(Regex("[\\\\/:*?\"<>|\\s]"), "")?.take(24).orEmpty()
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        val outputFileName = "${baseName}_提取音频${suffix}_${ts}.m4a"
+
+        val tempFile = ExportTempCleaner.tempFileForTask(context, taskId)
+        try {
+            if (tempFile.exists()) runCatching { tempFile.delete() }
+            LosslessVideoTrimmer.extractAudioOnly(
+                context = context,
+                outputPath = tempFile.absolutePath,
+                outputFd = null,
+                rawSegments = segments
+            ) { p, cur, tot ->
+                onProgress((p * 0.90f).coerceIn(0f, 0.90f), cur, tot)
+            }
+
+            currentCoroutineContext().ensureActive()
+            val stagedSize = tempFile.length().coerceAtLeast(1L)
+
+            val customTreeUri = AppPreferences.getCustomExportTreeUri(context)
+            var fallbackNotice: String? = null
+            if (customTreeUri != null) {
+                if (AppPreferences.isCustomExportTreeValid(context, customTreeUri)) {
+                    val treeDoc = DocumentFile.fromTreeUri(context, customTreeUri)
+                        ?: throw IOException("无法访问自定义导出文件夹")
+                    val docFile = treeDoc.createFile("audio/mp4", outputFileName.removeSuffix(".m4a"))
+                        ?: throw IOException("无法在自定义文件夹创建音频文件")
+                    try {
+                        copyTempFileToMediaStore(context, tempFile, docFile.uri, segments.size, onProgress)
+                        runCatching { tempFile.delete() }
+                        onProgress(1f, segments.size, segments.size)
+                        val treePath = AppPreferences.getCustomExportDisplayPath(context)
+                            ?: AppPreferences.resolveTreeDisplayPath(context, customTreeUri)
+                        val finalName = docFile.name ?: outputFileName
+                        return ExportResult(
+                            outputUri = docFile.uri,
+                            displayName = finalName,
+                            displayPath = "$treePath/$finalName",
+                            elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
+                            outputSizeBytes = queryActualStatSize(context, docFile.uri).takeIf { it > 0L } ?: stagedSize,
+                            originalSizeBytes = totalOriginalSizeBytes,
+                            segmentCount = segments.size,
+                            sourceVideoCount = sourceCount,
+                            exportMode = ExportMode.LOSSLESS_DIRECT,
+                            exportAction = ExportAction.AUDIO_ONLY_M4A
+                        )
+                    } catch (t: Throwable) {
+                        runCatching { docFile.delete() }
+                        throw t
+                    }
+                } else {
+                    fallbackNotice = "自定义导出目录已失效，已自动回退保存至「Music/$OUTPUT_SUBFOLDER」"
+                }
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val relPath = "${Environment.DIRECTORY_MUSIC}/$OUTPUT_SUBFOLDER"
+                val nowSec = System.currentTimeMillis() / 1000L
+                val values = ContentValues().apply {
+                    put(MediaStore.Audio.Media.DISPLAY_NAME, outputFileName)
+                    put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, relPath)
+                    put(MediaStore.Audio.Media.DATE_ADDED, nowSec)
+                    put(MediaStore.Audio.Media.DATE_MODIFIED, nowSec)
+                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+                }
+                val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val outUri = resolver.insert(collection, values)
+                    ?: throw IOException("无法在 Music/$OUTPUT_SUBFOLDER 创建音频文件")
+                try {
+                    copyTempFileToMediaStore(context, tempFile, outUri, segments.size, onProgress)
+                    runCatching { tempFile.delete() }
+                    val actualSize = queryActualStatSize(context, outUri).takeIf { it > 0L } ?: stagedSize
+                    val doneValues = ContentValues().apply {
+                        put(MediaStore.Audio.Media.IS_PENDING, 0)
+                        put(MediaStore.Audio.Media.SIZE, actualSize)
+                    }
+                    resolver.update(outUri, doneValues, null, null)
+                    onProgress(1f, segments.size, segments.size)
+                    return ExportResult(
+                        outputUri = outUri,
+                        displayName = outputFileName,
+                        displayPath = "Music/$OUTPUT_SUBFOLDER/$outputFileName",
+                        elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
+                        outputSizeBytes = actualSize,
+                        originalSizeBytes = totalOriginalSizeBytes,
+                        segmentCount = segments.size,
+                        sourceVideoCount = sourceCount,
+                        exportMode = ExportMode.LOSSLESS_DIRECT,
+                        exportAction = ExportAction.AUDIO_ONLY_M4A,
+                        fallbackNotice = fallbackNotice
+                    )
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(outUri, null, null) }
+                    throw t
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val musicDir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                    OUTPUT_SUBFOLDER
+                )
+                if (!musicDir.exists()) musicDir.mkdirs()
+                val outFile = File(musicDir, outputFileName)
+                tempFile.copyTo(outFile, overwrite = true)
+                runCatching { tempFile.delete() }
+                MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf("audio/mp4"), null)
+                onProgress(1f, segments.size, segments.size)
+                return ExportResult(
+                    outputUri = Uri.fromFile(outFile),
+                    displayName = outputFileName,
+                    displayPath = "Music/$OUTPUT_SUBFOLDER/$outputFileName",
+                    elapsedMs = (SystemClock.elapsedRealtime() - startClockMs).coerceAtLeast(1L),
+                    outputSizeBytes = outFile.length(),
+                    originalSizeBytes = totalOriginalSizeBytes,
+                    segmentCount = segments.size,
+                    sourceVideoCount = sourceCount,
+                    exportMode = ExportMode.LOSSLESS_DIRECT,
+                    exportAction = ExportAction.AUDIO_ONLY_M4A,
+                    fallbackNotice = fallbackNotice
+                )
+            }
+        } finally {
+            if (tempFile.exists()) runCatching { tempFile.delete() }
         }
     }
 
@@ -152,6 +438,9 @@ object MediaStoreExporter {
         initialMode: ExportMode,
         coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
+        muteAudio: Boolean,
+        extraRotationDegrees: Int,
+        hdrToSdr: Boolean,
         outputFileName: String,
         startClockMs: Long,
         onModeResolved: (ExportMode) -> Unit,
@@ -169,7 +458,10 @@ object MediaStoreExporter {
                     context = context,
                     outputPath = tempCacheFile.absolutePath,
                     segments = segments,
-                    sourceInfos = sourceInfos
+                    sourceInfos = sourceInfos,
+                    muteAudio = muteAudio,
+                    extraRotationDegrees = extraRotationDegrees,
+                    hdrToSdr = hdrToSdr
                 ) { transcodeProgress, currentSeg, totalSeg ->
                     onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                 }
@@ -181,7 +473,9 @@ object MediaStoreExporter {
                         outputFd = null,
                         rawSegments = segments,
                         coverSourceUri = coverSourceUri,
-                        coverKeyframeUs = coverKeyframeUs
+                        coverKeyframeUs = coverKeyframeUs,
+                        muteAudio = muteAudio,
+                        extraRotationDegrees = extraRotationDegrees
                     ) { muxProgress, currentSeg, totalSeg ->
                         onProgress((muxProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                     }
@@ -195,7 +489,10 @@ object MediaStoreExporter {
                         context = context,
                         outputPath = tempCacheFile.absolutePath,
                         segments = segments,
-                        sourceInfos = sourceInfos
+                        sourceInfos = sourceInfos,
+                        muteAudio = muteAudio,
+                        extraRotationDegrees = extraRotationDegrees,
+                        hdrToSdr = hdrToSdr
                     ) { transcodeProgress, currentSeg, totalSeg ->
                         onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                     }
@@ -262,6 +559,9 @@ object MediaStoreExporter {
         initialMode: ExportMode,
         coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
+        muteAudio: Boolean,
+        extraRotationDegrees: Int,
+        hdrToSdr: Boolean,
         outputFileName: String,
         displayPath: String,
         startClockMs: Long,
@@ -301,7 +601,10 @@ object MediaStoreExporter {
                     context = context,
                     outputPath = tempCacheFile.absolutePath,
                     segments = segments,
-                    sourceInfos = sourceInfos
+                    sourceInfos = sourceInfos,
+                    muteAudio = muteAudio,
+                    extraRotationDegrees = extraRotationDegrees,
+                    hdrToSdr = hdrToSdr
                 ) { transcodeProgress, currentSeg, totalSeg ->
                     onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                 }
@@ -324,7 +627,9 @@ object MediaStoreExporter {
                             outputFd = null,
                             rawSegments = segments,
                             coverSourceUri = coverSourceUri,
-                            coverKeyframeUs = coverKeyframeUs
+                            coverKeyframeUs = coverKeyframeUs,
+                            muteAudio = muteAudio,
+                            extraRotationDegrees = extraRotationDegrees
                         ) { muxProgress, currentSeg, totalSeg ->
                             onProgress((muxProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                         }
@@ -345,6 +650,8 @@ object MediaStoreExporter {
                                 rawSegments = segments,
                                 coverSourceUri = coverSourceUri,
                                 coverKeyframeUs = coverKeyframeUs,
+                                muteAudio = muteAudio,
+                                extraRotationDegrees = extraRotationDegrees,
                                 onProgress = onProgress
                             )
                             runCatching { pfd.fileDescriptor.sync() }
@@ -361,7 +668,10 @@ object MediaStoreExporter {
                         context = context,
                         outputPath = tempCacheFile.absolutePath,
                         segments = segments,
-                        sourceInfos = sourceInfos
+                        sourceInfos = sourceInfos,
+                        muteAudio = muteAudio,
+                        extraRotationDegrees = extraRotationDegrees,
+                        hdrToSdr = hdrToSdr
                     ) { transcodeProgress, currentSeg, totalSeg ->
                         onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                     }
@@ -475,6 +785,9 @@ object MediaStoreExporter {
         initialMode: ExportMode,
         coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
+        muteAudio: Boolean,
+        extraRotationDegrees: Int,
+        hdrToSdr: Boolean,
         outputFileName: String,
         displayPath: String,
         startClockMs: Long,
@@ -496,6 +809,9 @@ object MediaStoreExporter {
                     outputPath = outputFile.absolutePath,
                     segments = segments,
                     sourceInfos = sourceInfos,
+                    muteAudio = muteAudio,
+                    extraRotationDegrees = extraRotationDegrees,
+                    hdrToSdr = hdrToSdr,
                     onProgress = onProgress
                 )
             } else {
@@ -507,6 +823,8 @@ object MediaStoreExporter {
                         rawSegments = segments,
                         coverSourceUri = coverSourceUri,
                         coverKeyframeUs = coverKeyframeUs,
+                        muteAudio = muteAudio,
+                        extraRotationDegrees = extraRotationDegrees,
                         onProgress = onProgress
                     )
                 } catch (e: Throwable) {
@@ -520,6 +838,9 @@ object MediaStoreExporter {
                         outputPath = outputFile.absolutePath,
                         segments = segments,
                         sourceInfos = sourceInfos,
+                        muteAudio = muteAudio,
+                        extraRotationDegrees = extraRotationDegrees,
+                        hdrToSdr = hdrToSdr,
                         onProgress = onProgress
                     )
                 }

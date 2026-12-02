@@ -12,9 +12,11 @@ import com.lossless.videocutter.engine.ExportQueueManager
 import com.lossless.videocutter.engine.ExportTempCleaner
 import com.lossless.videocutter.engine.KeyframeIndexCache
 import com.lossless.videocutter.engine.LosslessVideoTrimmer
+import com.lossless.videocutter.engine.MediaStoreExporter
 import com.lossless.videocutter.engine.ValidatedEditorDraft
 import com.lossless.videocutter.engine.VideoMetadataReader
 import com.lossless.videocutter.engine.VideoThumbnailExtractor
+import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
@@ -63,6 +65,8 @@ data class MainUiState(
     val editedPositionMs: Long = 0L,
     val isPlaying: Boolean = false,
     val isMuted: Boolean = false,
+    val extraRotationDegrees: Int = 0,
+    val isCapturingSnapshot: Boolean = false,
     val dpPerSecond: Float = 24f,
     val thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>> = emptyMap(),
     val keyframesByUri: Map<Uri, LongArray> = emptyMap(),
@@ -78,6 +82,7 @@ data class MainUiState(
     val showSettingsSheet: Boolean = false,
     val customExportDisplayPath: String? = null,
     val autoCleanOnExit: Boolean = false,
+    val hdrToSdrEnabled: Boolean = false,
     val privateCacheSizeBytes: Long = 0L,
     val isCleaningCache: Boolean = false,
     val storagePrecheckAlert: StoragePrecheckResult? = null,
@@ -210,7 +215,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 customExportDisplayPath = AppPreferences.getCustomExportDisplayPath(initApp),
-                autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(initApp)
+                autoCleanOnExit = AppPreferences.isAutoCleanOnExitEnabled(initApp),
+                hdrToSdrEnabled = AppPreferences.isHdrToSdrEnabled(initApp)
             )
         }
 
@@ -729,7 +735,150 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun toggleMute() {
-        _uiState.update { it.copy(isMuted = !it.isMuted) }
+        _uiState.update {
+            val next = !it.isMuted
+            it.copy(
+                isMuted = next,
+                toastMessage = if (next) "已开启静音（导出时将无损去除音轨）" else "已恢复原声导出"
+            )
+        }
+    }
+
+    fun rotateVideoClockwise90() {
+        _uiState.update { state ->
+            val nextRot = (state.extraRotationDegrees + 90) % 360
+            state.copy(
+                extraRotationDegrees = nextRot,
+                toastMessage = if (nextRot == 0) "已恢复原始方向" else "已无损旋转 +${nextRot}°（导出零重编码）"
+            )
+        }
+    }
+
+    fun captureOriginalFrameSnapshot(currentEditedMs: Long) {
+        val state = _uiState.value
+        if (state.isCapturingSnapshot) return
+        val mapping = state.mapEditedToSource(currentEditedMs) ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isCapturingSnapshot = true) }
+            try {
+                val (_, displayPath) = MediaStoreExporter.saveCurrentFrameSnapshot(
+                    context = getApplication(),
+                    sourceUri = mapping.segment.sourceUri,
+                    sourceName = mapping.segment.sourceName,
+                    sourcePosUs = mapping.sourcePosMs * 1000L,
+                    extraRotationDegrees = state.extraRotationDegrees
+                )
+                _uiState.update {
+                    it.copy(
+                        isCapturingSnapshot = false,
+                        toastMessage = "原画截图已保存：$displayPath"
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isCapturingSnapshot = false,
+                        toastMessage = "截图失败：${e.localizedMessage ?: "未知错误"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun enqueueAudioOnlyExport() {
+        val state = _uiState.value
+        val primaryInfo = state.primaryVideoInfo ?: return
+        if (state.segments.isEmpty()) return
+
+        val app = getApplication<Application>()
+        val estAudioBytes = ((state.editedDurationMs / 1000L) * 16_384L).coerceAtLeast(256L * 1024L)
+        val precheck = DeviceHealthMonitor.checkStorageBeforeEnqueue(
+            context = app,
+            newEstimatedBytes = estAudioBytes,
+            activePendingEstimatedBytes = ExportQueueManager.getActivePendingEstimatedBytes(),
+            requiresCacheStaging = true
+        )
+        if (!precheck.passed) {
+            _uiState.update { it.copy(storagePrecheckAlert = precheck) }
+            return
+        }
+
+        ExportQueueManager.enqueue(
+            context = app,
+            primaryVideoInfo = primaryInfo,
+            totalOriginalSizeBytes = state.totalOriginalSizeBytes,
+            segments = state.segments,
+            coverSourceUri = null,
+            coverKeyframeUs = null,
+            exportMode = ExportMode.LOSSLESS_DIRECT,
+            exportAction = ExportAction.AUDIO_ONLY_M4A
+        )
+
+        bannerAutoHideJob?.cancel()
+        _uiState.update {
+            it.copy(
+                showQuickSwitchBanner = true,
+                toastMessage = "已提交无损纯音频提取（.m4a）至后台队列"
+            )
+        }
+        bannerAutoHideJob = viewModelScope.launch {
+            delay(5_000L)
+            _uiState.update { it.copy(showQuickSwitchBanner = false) }
+        }
+    }
+
+    fun enqueueSeparateSegmentsExport() {
+        val state = _uiState.value
+        if (state.segments.size < 2) {
+            enqueueCurrentExport()
+            return
+        }
+
+        val app = getApplication<Application>()
+        val hasCustomSafDir = AppPreferences.getCustomExportTreeUri(app) != null
+        val precheck = DeviceHealthMonitor.checkStorageBeforeEnqueue(
+            context = app,
+            newEstimatedBytes = state.estimatedOutputBytes,
+            activePendingEstimatedBytes = ExportQueueManager.getActivePendingEstimatedBytes(),
+            requiresCacheStaging = hasCustomSafDir || ExportQueueManager.hasActiveTranscodeTasks()
+        )
+        if (!precheck.passed) {
+            _uiState.update { it.copy(storagePrecheckAlert = precheck) }
+            return
+        }
+
+        val sourceByUri = state.videoSources.associateBy { it.uri }
+        var submitted = 0
+        state.segments.forEachIndexed { idx, seg ->
+            val info = sourceByUri[seg.sourceUri] ?: state.primaryVideoInfo ?: return@forEachIndexed
+            ExportQueueManager.enqueue(
+                context = app,
+                primaryVideoInfo = info,
+                totalOriginalSizeBytes = info.fileSizeBytes,
+                segments = listOf(seg),
+                coverSourceUri = null,
+                coverKeyframeUs = null,
+                exportMode = ExportMode.LOSSLESS_DIRECT,
+                muteAudio = state.isMuted,
+                extraRotationDegrees = state.extraRotationDegrees,
+                exportAction = ExportAction.VIDEO_MP4,
+                customFileSuffix = "_第${idx + 1}段",
+                customTitlePrefix = "独立导出 #${idx + 1}"
+            )
+            submitted++
+        }
+
+        bannerAutoHideJob?.cancel()
+        _uiState.update {
+            it.copy(
+                showQuickSwitchBanner = submitted > 0,
+                toastMessage = "已将 $submitted 个片段分别作为独立无损任务加入队列"
+            )
+        }
+        bannerAutoHideJob = viewModelScope.launch {
+            delay(5_000L)
+            _uiState.update { it.copy(showQuickSwitchBanner = false) }
+        }
     }
 
     fun selectSegment(segmentId: Long): Pair<Int, Long>? {
@@ -1234,6 +1383,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 coverSourceUri = groupCoverUri,
                 coverKeyframeUs = groupCoverUs,
                 exportMode = groupMode,
+                muteAudio = state.isMuted,
+                extraRotationDegrees = state.extraRotationDegrees,
                 customFileSuffix = group.specKey.fileNameSuffix,
                 customTitlePrefix = "无损拆分(${group.specKey.resolutionTag} ${group.specKey.codecShortName})"
             )
@@ -1288,7 +1439,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             segments = state.segments,
             coverSourceUri = state.coverSourceUri,
             coverKeyframeUs = state.coverKeyframeUs,
-            exportMode = state.exportMode
+            exportMode = state.exportMode,
+            muteAudio = state.isMuted,
+            extraRotationDegrees = state.extraRotationDegrees
         )
 
         bannerAutoHideJob?.cancel()
@@ -1363,6 +1516,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoCleanOnExit(enabled: Boolean) {
         AppPreferences.setAutoCleanOnExitEnabled(getApplication(), enabled)
         _uiState.update { it.copy(autoCleanOnExit = enabled) }
+    }
+
+    fun setHdrToSdrEnabled(enabled: Boolean) {
+        AppPreferences.setHdrToSdrEnabled(getApplication(), enabled)
+        _uiState.update { it.copy(hdrToSdrEnabled = enabled) }
     }
 
     /**

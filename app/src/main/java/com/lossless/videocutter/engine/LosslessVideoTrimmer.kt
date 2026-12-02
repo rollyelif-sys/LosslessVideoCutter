@@ -170,6 +170,8 @@ object LosslessVideoTrimmer {
         rawSegments: List<VideoSegment>,
         coverSourceUri: Uri? = null,
         coverKeyframeUs: Long? = null,
+        muteAudio: Boolean = false,
+        extraRotationDegrees: Int = 0,
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ) {
         require(outputPath != null || outputFd != null) { "必须提供 outputPath 或 outputFd" }
@@ -201,14 +203,15 @@ object LosslessVideoTrimmer {
             }
 
             val dstVideoTrackIndex = muxConfig.baseVideoFormat?.let { muxer.addTrack(it) } ?: -1
-            val dstAudioTrackIndex = if (muxConfig.includeAudioTrack && muxConfig.baseAudioFormat != null) {
+            val dstAudioTrackIndex = if (!muteAudio && muxConfig.includeAudioTrack && muxConfig.baseAudioFormat != null) {
                 muxer.addTrack(muxConfig.baseAudioFormat)
             } else {
                 -1
             }
 
-            if (muxConfig.rotationDegrees != 0) {
-                muxer.setOrientationHint(muxConfig.rotationDegrees)
+            val finalRotation = ((muxConfig.rotationDegrees + extraRotationDegrees) % 360 + 360) % 360
+            if (finalRotation != 0) {
+                muxer.setOrientationHint(finalRotation)
             }
 
             var buffer = ByteBuffer.allocateDirect(muxConfig.initialBufferSize)
@@ -834,6 +837,168 @@ object LosslessVideoTrimmer {
             0
         } finally {
             runCatching { retriever.release() }
+        }
+    }
+
+    /**
+     * 纯音频无损流复制提取（导出 .m4a，零重编码 1 秒完成）：
+     * 仅选中源视频的音频轨，按保留片段顺序拷贝原始音频帧并保持严格单调递增时间戳。
+     */
+    suspend fun extractAudioOnly(
+        context: Context,
+        outputPath: String? = null,
+        outputFd: FileDescriptor? = null,
+        rawSegments: List<VideoSegment>,
+        onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
+    ) {
+        require(outputPath != null || outputFd != null) { "必须提供 outputPath 或 outputFd" }
+
+        val segments = normalizeSegments(rawSegments)
+        if (segments.isEmpty()) {
+            throw IllegalArgumentException("没有有效的片段可供提取音频")
+        }
+
+        val prevThreadPriority = Process.getThreadPriority(Process.myTid())
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+
+        val totalTargetDurationUs = segments.sumOf { it.durationUs }.coerceAtLeast(1L)
+        var activeHandle: ActiveSourceHandle? = null
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+
+        try {
+            currentCoroutineContext().ensureActive()
+            onProgress(0f, 1, segments.size)
+
+            // 探测首个可用音频轨格式
+            var baseAudioFormat: MediaFormat? = null
+            for (seg in segments) {
+                currentCoroutineContext().ensureActive()
+                val h = openSingleExtractorHandle(context, seg.sourceUri)
+                try {
+                    if (h.audioTrackIndex != -1 && h.audioFormat != null) {
+                        baseAudioFormat = h.audioFormat
+                        break
+                    }
+                } finally {
+                    h.closeQuietly()
+                }
+            }
+            val audioFmt = baseAudioFormat
+                ?: throw IllegalArgumentException("所选视频片段不包含音轨，无法提取音频")
+
+            muxer = if (outputPath != null) {
+                MediaMuxer(outputPath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            } else {
+                MediaMuxer(outputFd!!, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            }
+            val dstAudioTrack = muxer.addTrack(audioFmt)
+            var buffer = ByteBuffer.allocateDirect(computeInitialBufferSize(null, audioFmt))
+            val bufferInfo = MediaCodec.BufferInfo()
+
+            muxer.start()
+            muxerStarted = true
+
+            var audioOffsetUs = 0L
+            var lastAudioPtsUs = -1L
+            var totalSamplesWritten = 0
+            var completedTargetDurationUs = 0L
+            var lastProgressEmitClockMs = SystemClock.elapsedRealtime()
+            var packetCheckCounter = 0
+
+            segments.forEachIndexed { index, segment ->
+                currentCoroutineContext().ensureActive()
+                val current = activeHandle
+                val handle = if (current != null && current.uri == segment.sourceUri) {
+                    current.unselectAllTracks()
+                    current
+                } else {
+                    current?.closeQuietly()
+                    openSingleExtractorHandle(context, segment.sourceUri).also { activeHandle = it }
+                }
+
+                val aTrack = handle.audioTrackIndex
+                if (aTrack == -1) {
+                    completedTargetDurationUs += segment.durationUs
+                    audioOffsetUs += segment.durationUs
+                    return@forEachIndexed
+                }
+
+                val extractor = handle.extractor
+                extractor.selectTrack(aTrack)
+                extractor.seekTo(segment.startUs.coerceAtLeast(0L), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+                var firstSegAudioUs = -1L
+                var maxSegAudioUs = -1L
+                val segTargetDurUs = segment.durationUs.coerceAtLeast(1L)
+
+                while (true) {
+                    if ((++packetCheckCounter and 63) == 0) {
+                        currentCoroutineContext().ensureActive()
+                    }
+                    val sampleTime = extractor.sampleTime
+                    if (sampleTime < 0L || sampleTime > segment.endUs) break
+                    if (sampleTime < segment.startUs) {
+                        if (!extractor.advance()) break
+                        continue
+                    }
+
+                    val (sampleSize, activeBuf) = readSampleWithResize(extractor, buffer)
+                    buffer = activeBuf
+                    if (sampleSize < 0) break
+
+                    if (firstSegAudioUs < 0L) firstSegAudioUs = sampleTime
+                    if (sampleTime > maxSegAudioUs) maxSegAudioUs = sampleTime
+
+                    var outPts = audioOffsetUs + (sampleTime - firstSegAudioUs)
+                    if (outPts <= lastAudioPtsUs) {
+                        outPts = lastAudioPtsUs + 1L
+                    }
+                    lastAudioPtsUs = outPts
+
+                    bufferInfo.offset = 0
+                    bufferInfo.size = sampleSize
+                    bufferInfo.presentationTimeUs = outPts
+                    bufferInfo.flags = mapSampleFlags(extractor.sampleFlags)
+                    muxer.writeSampleData(dstAudioTrack, buffer, bufferInfo)
+                    totalSamplesWritten++
+
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (nowMs - lastProgressEmitClockMs >= PROGRESS_THROTTLE_MS) {
+                        lastProgressEmitClockMs = nowMs
+                        val inSeg = (sampleTime - segment.startUs).coerceIn(0L, segTargetDurUs)
+                        val ratio = ((completedTargetDurationUs + inSeg).toFloat() / totalTargetDurationUs.toFloat())
+                            .coerceIn(0f, 0.99f)
+                        onProgress(ratio, index + 1, segments.size)
+                    }
+
+                    if (!extractor.advance()) break
+                }
+
+                handle.unselectAllTracks()
+                val segSpanUs = if (firstSegAudioUs >= 0L && maxSegAudioUs >= firstSegAudioUs) {
+                    (maxSegAudioUs - firstSegAudioUs) + 23_220L
+                } else {
+                    segTargetDurUs
+                }
+                audioOffsetUs += segSpanUs
+                completedTargetDurationUs += segTargetDurUs
+            }
+
+            if (totalSamplesWritten <= 0) {
+                throw IOException("选定时间范围内未提取到有效音频帧")
+            }
+
+            onProgress(1f, segments.size, segments.size)
+        } finally {
+            activeHandle?.closeQuietly()
+            if (muxer != null) {
+                if (muxerStarted) {
+                    runCatching { muxer.stop() }
+                }
+                runCatching { muxer.release() }
+            }
+            runCatching { Process.setThreadPriority(prevThreadPriority) }
         }
     }
 }

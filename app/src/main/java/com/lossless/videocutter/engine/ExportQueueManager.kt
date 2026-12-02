@@ -2,6 +2,7 @@ package com.lossless.videocutter.engine
 
 import android.content.Context
 import android.net.Uri
+import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
@@ -67,6 +68,9 @@ object ExportQueueManager {
         coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
         exportMode: ExportMode = ExportMode.LOSSLESS_DIRECT,
+        muteAudio: Boolean = false,
+        extraRotationDegrees: Int = 0,
+        exportAction: ExportAction = ExportAction.VIDEO_MP4,
         customFileSuffix: String? = null,
         customTitlePrefix: String? = null
     ): ExportTask {
@@ -78,10 +82,16 @@ object ExportQueueManager {
         val distinctSourceUris = snapshotSegments.map { it.sourceUri }.distinct()
         val sourceCount = distinctSourceUris.size
         val estimatedDurationMs = snapshotSegments.sumOf { it.durationMs }
-        val estimatedSizeBytes = snapshotSegments.sumOf { it.estimatedBytes }
+        val estimatedSizeBytes = if (exportAction == ExportAction.AUDIO_ONLY_M4A) {
+            // 纯音频大约按 16KB/s 估算
+            ((estimatedDurationMs / 1000L) * 16_384L).coerceAtLeast(128L * 1024L)
+        } else {
+            snapshotSegments.sumOf { it.estimatedBytes }
+        }
 
         val taskId = UUID.randomUUID().toString().replace("-", "").take(10)
         val title = when {
+            exportAction == ExportAction.AUDIO_ONLY_M4A -> "提取音频(.m4a) · ${snapshotPrimary.displayName}"
             !customTitlePrefix.isNullOrBlank() -> "$customTitlePrefix · ${snapshotPrimary.displayName}"
             sourceCount > 1 -> "合并${sourceCount}个源 · ${snapshotPrimary.displayName}"
             else -> snapshotPrimary.displayName
@@ -98,6 +108,9 @@ object ExportQueueManager {
             customFileSuffix = customFileSuffix,
             coverSourceUri = coverSourceUri,
             coverKeyframeUs = coverKeyframeUs,
+            muteAudio = muteAudio,
+            extraRotationDegrees = extraRotationDegrees,
+            exportAction = exportAction,
             estimatedDurationMs = estimatedDurationMs,
             estimatedSizeBytes = estimatedSizeBytes,
             exportMode = exportMode,
@@ -288,6 +301,9 @@ object ExportQueueManager {
                             customFileSuffix = candidate.customFileSuffix,
                             coverSourceUri = candidate.coverSourceUri,
                             coverKeyframeUs = candidate.coverKeyframeUs,
+                            muteAudio = candidate.muteAudio,
+                            extraRotationDegrees = candidate.extraRotationDegrees,
+                            exportAction = candidate.exportAction,
                             onModeResolved = { resolvedMode ->
                                 updateTaskById(candidate.taskId) { item ->
                                     item.copy(exportMode = resolvedMode)

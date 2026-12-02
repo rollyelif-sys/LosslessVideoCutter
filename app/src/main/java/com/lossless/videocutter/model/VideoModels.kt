@@ -39,6 +39,14 @@ enum class ExportMode {
 }
 
 /**
+ * 导出任务目标类型：合并视频（MP4）或无损提取纯音频（M4A）。
+ */
+enum class ExportAction {
+    VIDEO_MP4,
+    AUDIO_ONLY_M4A
+}
+
+/**
  * 用于规格分组分析的归一化视频规格键（已对齐 1088 vs 1080 宏块高度与旋转角度）。
  */
 data class VideoSpecKey(
@@ -167,6 +175,7 @@ data class ExportResult(
     val segmentCount: Int,
     val sourceVideoCount: Int = 1,
     val exportMode: ExportMode = ExportMode.LOSSLESS_DIRECT,
+    val exportAction: ExportAction = ExportAction.VIDEO_MP4,
     val fallbackNotice: String? = null
 )
 
@@ -192,6 +201,9 @@ data class ExportTask(
     val customFileSuffix: String? = null,
     val coverSourceUri: Uri?,
     val coverKeyframeUs: Long?,
+    val muteAudio: Boolean = false,
+    val extraRotationDegrees: Int = 0,
+    val exportAction: ExportAction = ExportAction.VIDEO_MP4,
     val estimatedDurationMs: Long,
     val estimatedSizeBytes: Long,
     val exportMode: ExportMode = ExportMode.LOSSLESS_DIRECT,

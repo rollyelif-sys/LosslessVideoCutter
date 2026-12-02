@@ -19,6 +19,7 @@ import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Codec
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
@@ -78,13 +79,17 @@ object CompatibleVideoMerger {
         outputPath: String,
         segments: List<VideoSegment>,
         sourceInfos: Map<Uri, VideoInfo>,
+        muteAudio: Boolean = false,
+        extraRotationDegrees: Int = 0,
+        hdrToSdr: Boolean = false,
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ) {
         if (segments.isEmpty()) {
             throw IllegalArgumentException("没有有效的视频片段可供合并")
         }
 
-        val spec = computeMergeTargetSpec(segments, sourceInfos)
+        val normalizedExtraRot = ((extraRotationDegrees % 360) + 360) % 360
+        val spec = computeMergeTargetSpec(segments, sourceInfos, muteAudio, normalizedExtraRot)
         val totalDurationMs = segments.sumOf { it.durationMs }.coerceAtLeast(1L)
 
         val outFile = File(outputPath)
@@ -130,7 +135,7 @@ object CompatibleVideoMerger {
                 handler.post {
                     if (finished.get()) return@post
                     try {
-                        val composition = buildComposition(segments, spec)
+                        val composition = buildComposition(segments, spec, normalizedExtraRot, hdrToSdr)
                         val encoderFactory = buildEncoderFactory(context, spec.targetVideoBitrateBps)
 
                         val listener = object : Transformer.Listener {
@@ -212,13 +217,26 @@ object CompatibleVideoMerger {
 
     private fun buildComposition(
         segments: List<VideoSegment>,
-        spec: MergeTargetSpec
+        spec: MergeTargetSpec,
+        extraRotationDegrees: Int,
+        hdrToSdr: Boolean
     ): Composition {
         val presentation = Presentation.createForWidthAndHeight(
             spec.targetWidth,
             spec.targetHeight,
             Presentation.LAYOUT_SCALE_TO_FIT
         )
+        val videoEffects = buildList<androidx.media3.common.Effect> {
+            if (extraRotationDegrees != 0) {
+                // Media3 旋转角为逆时针，顺时针旋转 90° 对应 -90f
+                add(
+                    ScaleAndRotateTransformation.Builder()
+                        .setRotationDegrees(-extraRotationDegrees.toFloat())
+                        .build()
+                )
+            }
+            add(presentation)
+        }
 
         val editedItems = segments.map { segment ->
             val mediaItem = MediaItem.Builder()
@@ -243,7 +261,7 @@ object CompatibleVideoMerger {
             }
 
             val builder = EditedMediaItem.Builder(mediaItem)
-                .setEffects(Effects(audioProcessors, listOf(presentation)))
+                .setEffects(Effects(audioProcessors, videoEffects))
             if (!spec.hasAnyAudio) {
                 builder.setRemoveAudio(true)
             }
@@ -257,10 +275,13 @@ object CompatibleVideoMerger {
         }
         val sequence = sequenceBuilder.build()
 
-        return Composition.Builder(listOf(sequence))
+        val compBuilder = Composition.Builder(listOf(sequence))
             .setTransmuxAudio(false)
             .setTransmuxVideo(false)
-            .build()
+        if (hdrToSdr) {
+            compBuilder.setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+        }
+        return compBuilder.build()
     }
 
     @Suppress("DEPRECATION")
@@ -318,7 +339,9 @@ object CompatibleVideoMerger {
 
     private fun computeMergeTargetSpec(
         segments: List<VideoSegment>,
-        sourceInfos: Map<Uri, VideoInfo>
+        sourceInfos: Map<Uri, VideoInfo>,
+        muteAudio: Boolean,
+        extraRotationDegrees: Int
     ): MergeTargetSpec {
         var landscapeDurationMs = 0L
         var portraitDurationMs = 0L
@@ -363,8 +386,13 @@ object CompatibleVideoMerger {
             }
         }
 
-        // 以总时长占比较高的方向为主画布方向，分辨率就高不就低且不超过源视频最高分辨率
-        val isLandscapeCanvas = landscapeDurationMs >= portraitDurationMs
+        // 以总时长占比较高的方向为主画布方向（若用户手动旋转 90°/270° 则同步翻转画布宽高）
+        val swapCanvas = extraRotationDegrees == 90 || extraRotationDegrees == 270
+        val isLandscapeCanvas = if (swapCanvas) {
+            portraitDurationMs > landscapeDurationMs
+        } else {
+            landscapeDurationMs >= portraitDurationMs
+        }
         val bestLong = max(maxAreaW, maxAreaH).coerceAtMost(maxSourceLongSide.coerceAtLeast(16))
         val bestShort = min(maxAreaW, maxAreaH).coerceAtMost(maxSourceShortSide.coerceAtLeast(16))
 
@@ -416,7 +444,7 @@ object CompatibleVideoMerger {
             targetHeight = targetH,
             videoMimeType = videoMime,
             targetVideoBitrateBps = targetBitrate,
-            hasAnyAudio = hasAnyAudio
+            hasAnyAudio = !muteAudio && hasAnyAudio
         )
     }
 

@@ -371,10 +371,12 @@ fun SettingsBottomSheet(
     privateCacheSizeBytes: Long,
     isCleaningCache: Boolean,
     autoCleanOnExit: Boolean,
+    hdrToSdrEnabled: Boolean,
     onPickCustomExportFolder: () -> Unit,
     onResetDefaultExportFolder: () -> Unit,
     onCleanCachesAndRecords: () -> Unit,
     onToggleAutoCleanOnExit: (Boolean) -> Unit,
+    onToggleHdrToSdr: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -460,6 +462,33 @@ fun SettingsBottomSheet(
                                 )
                             }
                         }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp)
+                        ) {
+                            Text(
+                                text = "兼容转码时自动 HDR 转 SDR",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "仅对异规格硬件转码生效，防止 HDR 视频发社交平台发灰过曝",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = hdrToSdrEnabled,
+                            onCheckedChange = onToggleHdrToSdr
+                        )
                     }
                 }
             }

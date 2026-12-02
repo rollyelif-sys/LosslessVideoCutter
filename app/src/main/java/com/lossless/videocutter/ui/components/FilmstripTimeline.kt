@@ -98,6 +98,7 @@ fun FilmstripTimeline(
     isScrubbingFlow: StateFlow<Boolean>,
     editedPositionMsProvider: () -> Long,
     losslessSyncHintProvider: () -> LosslessSyncHint?,
+    keyframesByUri: Map<Uri, LongArray> = emptyMap(),
     dpPerSecond: Float,
     onDpPerSecondChange: (Float) -> Unit,
     onSelectSegment: (Long) -> Unit,
@@ -387,6 +388,7 @@ fun FilmstripTimeline(
                                     isSelected = isSelected,
                                     lastModified = lastMod,
                                     quantStepMs = quantStepMs,
+                                    keyframes = keyframesByUri[segment.sourceUri],
                                     renderVersion = thumbRenderVersion,
                                     onClick = { onSelectSegment(segment.id) },
                                     modifier = Modifier
@@ -667,6 +669,7 @@ private fun ClipThumbnailBlock(
     isSelected: Boolean,
     lastModified: Long,
     quantStepMs: Long,
+    keyframes: LongArray?,
     renderVersion: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
@@ -714,6 +717,31 @@ private fun ClipThumbnailBlock(
                         dstOffset = IntOffset(leftPx, 0),
                         dstSize = IntSize(drawW, size.height.roundToInt())
                     )
+                }
+            }
+
+            // 在片段顶部边缘绘制可见关键帧（I帧）青蓝色小刻度点，直观展示真实无损切点分布
+            if (keyframes != null && keyframes.isNotEmpty() && segment.durationUs > 0L) {
+                val segStartUs = segment.startUs
+                val segEndUs = segment.endUs
+                val segDurUs = segment.durationUs.toFloat()
+                val dotRadius = 2.dp.toPx()
+                val dotY = 4.dp.toPx()
+                var lastDrawnX = -999f
+                val minGapPx = 6.dp.toPx()
+
+                for (kfUs in keyframes) {
+                    if (kfUs < segStartUs) continue
+                    if (kfUs > segEndUs) break
+                    val x = ((kfUs - segStartUs) / segDurUs) * size.width
+                    if (x - lastDrawnX >= minGapPx) {
+                        drawCircle(
+                            color = SyncMarkerCyan.copy(alpha = 0.85f),
+                            radius = dotRadius,
+                            center = Offset(x, dotY)
+                        )
+                        lastDrawnX = x
+                    }
                 }
             }
         }
