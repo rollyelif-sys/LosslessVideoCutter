@@ -65,10 +65,11 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.ui.PlayerView
-import com.lossless.videocutter.model.ExportState
+import com.lossless.videocutter.model.ExportTaskStatus
 import com.lossless.videocutter.ui.components.CoverPreviewDialog
 import com.lossless.videocutter.ui.components.EditorToolBar
-import com.lossless.videocutter.ui.components.ExportStateDialog
+import com.lossless.videocutter.ui.components.EnqueuedQuickSwitchBanner
+import com.lossless.videocutter.ui.components.ExportQueueBottomSheet
 import com.lossless.videocutter.ui.components.FilmstripTimeline
 import com.lossless.videocutter.ui.components.IncompatibilityAlertDialog
 import com.lossless.videocutter.ui.components.LocalVideoPickerDialog
@@ -134,6 +135,7 @@ fun MainScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val uiState by viewModel.uiState.collectAsState()
+    val exportTasks by viewModel.exportTasks.collectAsState()
 
     var showCoverDialog by remember { mutableStateOf(false) }
     var showLocalPickerDialog by remember { mutableStateOf(false) }
@@ -141,6 +143,7 @@ fun MainScreen(
     var showExitConfirmDialog by remember { mutableStateOf(false) }
     var isAppendPickerMode by remember { mutableStateOf(false) }
     var permissionVersion by remember { mutableIntStateOf(0) }
+    var askedNotificationPermission by remember { mutableStateOf(false) }
 
     val hasUnsavedEdits = uiState.primaryVideoInfo != null &&
         (uiState.canUndo || uiState.segments.size > 1 || uiState.coverKeyframeUs != null)
@@ -148,6 +151,11 @@ fun MainScreen(
     val initialAccess = remember { checkVideoReadAccess(context) }
     var hasVideoReadPermission by remember { mutableStateOf(initialAccess.first) }
     var isPartialVideoAccess by remember { mutableStateOf(initialAccess.second) }
+
+    // Android 13+ 后台导出通知栏进度权限（可选申请，绝不阻塞导出队列入队）
+    val requestNotificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* 拒绝通知权限时仍保持前台服务与内存队列正常导出 */ }
 
     // 接收外部「分享」或「打开方式」传入的视频
     LaunchedEffect(incomingVideoUri) {
@@ -352,7 +360,7 @@ fun MainScreen(
                 canReverseOrder = uiState.canReverseOrder,
                 canExport = uiState.primaryVideoInfo != null &&
                     uiState.segments.isNotEmpty() &&
-                    uiState.exportState !is ExportState.Exporting,
+                    !uiState.isLoadingVideo,
                 onSplit = {
                     exoPlayer.pause()
                     viewModel.splitAtPlayhead()
@@ -382,259 +390,300 @@ fun MainScreen(
                     }
                 },
                 onExport = {
-                    exoPlayer.pause()
-                    viewModel.startExport()
+                    // 注意：不暂停前台 ExoPlayer，保持边剪边导立即可操作
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !askedNotificationPermission) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            askedNotificationPermission = true
+                            requestNotificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
+                    viewModel.enqueueCurrentExport()
                 }
             )
         }
     ) { innerPadding ->
-        Column(
+        val activeQueueCount = remember(exportTasks) {
+            exportTasks.count {
+                it.status == ExportTaskStatus.RUNNING || it.status == ExportTaskStatus.QUEUED
+            }
+        }
+
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .padding(innerPadding)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val activeSourceCount = remember(uiState.segments) {
-                uiState.segments.map { it.sourceUri }.distinct().size
-            }
-
-            // 1. 顶部视频信息栏 + 「+ 添加视频 / 选择视频 / SAF」
-            VideoInfoHeader(
-                primaryVideo = uiState.primaryVideoInfo,
-                sourceCount = activeSourceCount,
-                totalOriginalDurationMs = uiState.totalOriginalDurationMs,
-                totalOriginalSizeBytes = uiState.totalOriginalSizeBytes,
-                isLoading = uiState.isLoadingVideo || uiState.exportState is ExportState.Exporting,
-                onOpenLocalPickerNew = { openLocalPicker(false) },
-                onOpenLocalPickerAppend = { openLocalPicker(true) },
-                onPickFromSaf = {
-                    exoPlayer.pause()
-                    isAppendPickerMode = uiState.primaryVideoInfo != null
-                    openSafLauncher.launch(arrayOf("video/mp4", "video/*"))
-                }
-            )
-
-            if (uiState.primaryVideoInfo == null) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable(
-                                enabled = !uiState.isLoadingVideo,
-                                onClick = { openLocalPicker(false) }
-                            )
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 40.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Text(
-                                text = "点击此处选择本地视频（支持多选合并）",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "支持导入一个或多个相同规格视频，自由分割、删除中间段、调整顺序，\n" +
-                                    "纯原生流复制 1~5 秒极速无损拼接导出。",
-                                style = MaterialTheme.typography.bodySmall,
-                                textAlign = TextAlign.Center,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-            } else {
-                // 2. 视频预览窗口
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center
-                ) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
-                                layoutParams = FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                                player = exoPlayer
-                            }
-                        },
-                        update = { view ->
-                            if (view.player !== exoPlayer) {
-                                view.player = exoPlayer
-                            }
-                        },
-                        modifier = Modifier.matchParentSize()
-                    )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val activeSourceCount = remember(uiState.segments) {
+                    uiState.segments.map { it.sourceUri }.distinct().size
                 }
 
-                // 3. 播控栏（撤销 / 重做 · 播放/暂停与 0.1s 时间 · 原声与轨道缩放）
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        CompactActionBtn(
-                            label = "撤销",
-                            enabled = uiState.canUndo,
-                            onClick = {
-                                exoPlayer.pause()
-                                viewModel.undo()
-                            }
-                        )
-                        CompactActionBtn(
-                            label = "重做",
-                            enabled = uiState.canRedo,
-                            onClick = {
-                                exoPlayer.pause()
-                                viewModel.redo()
-                            }
-                        )
-                    }
-
-                    FilledTonalButton(
-                        onClick = {
-                            if (exoPlayer.isPlaying) {
-                                exoPlayer.pause()
-                            } else {
-                                exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                                val startPos = if (uiState.editedPositionMs >= uiState.editedDurationMs - 50L) {
-                                    0L
-                                } else {
-                                    uiState.editedPositionMs
-                                }
-                                seekAndUpdateEditedPosition(startPos)
-                                exoPlayer.play()
-                            }
-                        },
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = Color(0xFF1E293B),
-                            contentColor = Color.White
-                        )
-                    ) {
-                        val icon = if (uiState.isPlaying) "⏸ " else "▶ "
-                        Text(
-                            text = "$icon${FormatUtils.formatTimePrecise(uiState.editedPositionMs)} / ${FormatUtils.formatTimePrecise(uiState.editedDurationMs)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        CompactActionBtn(
-                            label = if (uiState.isMuted) "静音" else "原声",
-                            enabled = true,
-                            onClick = viewModel::toggleMute
-                        )
-                        CompactActionBtn(
-                            label = "−",
-                            enabled = true,
-                            onClick = viewModel::zoomOut
-                        )
-                        CompactActionBtn(
-                            label = "+",
-                            enabled = true,
-                            onClick = viewModel::zoomIn
-                        )
-                    }
-                }
-
-                // 4. 亚秒级精准微调栏
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    NudgeChip("-5秒", Modifier.weight(1f)) {
+                // 1. 顶部视频信息栏 + 常驻「导出任务」状态胶囊 + 「+ 添加视频 / 选择视频 / SAF」
+                VideoInfoHeader(
+                    primaryVideo = uiState.primaryVideoInfo,
+                    sourceCount = activeSourceCount,
+                    totalOriginalDurationMs = uiState.totalOriginalDurationMs,
+                    totalOriginalSizeBytes = uiState.totalOriginalSizeBytes,
+                    isLoading = uiState.isLoadingVideo,
+                    exportTasks = exportTasks,
+                    recentAllCompletedHighlight = uiState.recentAllCompletedHighlight,
+                    onOpenExportQueue = viewModel::openExportQueueSheet,
+                    onOpenLocalPickerNew = { openLocalPicker(false) },
+                    onOpenLocalPickerAppend = { openLocalPicker(true) },
+                    onPickFromSaf = {
                         exoPlayer.pause()
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        seekAndUpdateEditedPosition(uiState.editedPositionMs - 5_000L)
-                    }
-                    NudgeChip("-1秒", Modifier.weight(1f)) {
-                        exoPlayer.pause()
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        seekAndUpdateEditedPosition(uiState.editedPositionMs - 1_000L)
-                    }
-                    NudgeChip("-0.2秒", Modifier.weight(1.1f)) {
-                        exoPlayer.pause()
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        seekAndUpdateEditedPosition(uiState.editedPositionMs - 200L)
-                    }
-                    NudgeChip("+0.2秒", Modifier.weight(1.1f)) {
-                        exoPlayer.pause()
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        seekAndUpdateEditedPosition(uiState.editedPositionMs + 200L)
-                    }
-                    NudgeChip("+1秒", Modifier.weight(1f)) {
-                        exoPlayer.pause()
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        seekAndUpdateEditedPosition(uiState.editedPositionMs + 1_000L)
-                    }
-                    NudgeChip("+5秒", Modifier.weight(1f)) {
-                        exoPlayer.pause()
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        seekAndUpdateEditedPosition(uiState.editedPositionMs + 5_000L)
-                    }
-                }
-
-                // 5. 剪映风格多视频胶片时间轴（拖动切换 CLOSEST_SYNC + 70ms 节流 + 暂缓后台抽帧）
-                FilmstripTimeline(
-                    segments = uiState.segments,
-                    isMultiSource = activeSourceCount > 1,
-                    selectedSegmentId = uiState.selectedSegmentId,
-                    editedDurationMs = uiState.editedDurationMs,
-                    editedPositionMs = uiState.editedPositionMs,
-                    dpPerSecond = uiState.dpPerSecond,
-                    thumbnailsByUri = uiState.thumbnailsByUri,
-                    onSelectSegment = { segId ->
-                        exoPlayer.pause()
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        viewModel.selectSegment(segId)?.let { (idx, offsetMs) ->
-                            if (exoPlayer.mediaItemCount > idx) exoPlayer.seekTo(idx, offsetMs)
-                        }
-                    },
-                    onAppendVideoClick = { openLocalPicker(true) },
-                    onScrubStart = {
-                        exoPlayer.pause()
-                        viewModel.setScrubbing(true)
-                        exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                    },
-                    onScrubPosition = { editedMs ->
-                        viewModel.updateEditedPosition(editedMs, syncSelectedToPlayhead = true)
-                    },
-                    onScrubThrottledSeek = { editedMs ->
-                        seekExoToEditedMs(editedMs)
-                    },
-                    onScrubFinished = { editedMs ->
-                        exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                        seekExoToEditedMs(editedMs)
-                        viewModel.setScrubbing(false)
+                        isAppendPickerMode = uiState.primaryVideoInfo != null
+                        openSafLauncher.launch(arrayOf("video/mp4", "video/*"))
                     }
                 )
+
+                if (uiState.primaryVideoInfo == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable(
+                                    enabled = !uiState.isLoadingVideo,
+                                    onClick = { openLocalPicker(false) }
+                                )
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 40.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "点击此处选择本地视频（支持多选合并）",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = "支持边剪边导后台队列 · 自由分割、删除中间段、调整顺序，\n" +
+                                        "纯原生流复制极速无损导出，切后台或锁屏不中断。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    textAlign = TextAlign.Center,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    // 2. 视频预览窗口
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    useController = false
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    player = exoPlayer
+                                }
+                            },
+                            update = { view ->
+                                if (view.player !== exoPlayer) {
+                                    view.player = exoPlayer
+                                }
+                            },
+                            modifier = Modifier.matchParentSize()
+                        )
+                    }
+
+                    // 3. 播控栏（撤销 / 重做 · 播放/暂停与 0.1s 时间 · 原声与轨道缩放）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            CompactActionBtn(
+                                label = "撤销",
+                                enabled = uiState.canUndo,
+                                onClick = {
+                                    exoPlayer.pause()
+                                    viewModel.undo()
+                                }
+                            )
+                            CompactActionBtn(
+                                label = "重做",
+                                enabled = uiState.canRedo,
+                                onClick = {
+                                    exoPlayer.pause()
+                                    viewModel.redo()
+                                }
+                            )
+                        }
+
+                        FilledTonalButton(
+                            onClick = {
+                                if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
+                                } else {
+                                    exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                                    val startPos = if (uiState.editedPositionMs >= uiState.editedDurationMs - 50L) {
+                                        0L
+                                    } else {
+                                        uiState.editedPositionMs
+                                    }
+                                    seekAndUpdateEditedPosition(startPos)
+                                    exoPlayer.play()
+                                }
+                            },
+                            shape = RoundedCornerShape(50),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.filledTonalButtonColors(
+                                containerColor = Color(0xFF1E293B),
+                                contentColor = Color.White
+                            )
+                        ) {
+                            val icon = if (uiState.isPlaying) "⏸ " else "▶ "
+                            Text(
+                                text = "$icon${FormatUtils.formatTimePrecise(uiState.editedPositionMs)} / ${FormatUtils.formatTimePrecise(uiState.editedDurationMs)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            CompactActionBtn(
+                                label = if (uiState.isMuted) "静音" else "原声",
+                                enabled = true,
+                                onClick = viewModel::toggleMute
+                            )
+                            CompactActionBtn(
+                                label = "−",
+                                enabled = true,
+                                onClick = viewModel::zoomOut
+                            )
+                            CompactActionBtn(
+                                label = "+",
+                                enabled = true,
+                                onClick = viewModel::zoomIn
+                            )
+                        }
+                    }
+
+                    // 4. 亚秒级精准微调栏
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        NudgeChip("-5秒", Modifier.weight(1f)) {
+                            exoPlayer.pause()
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            seekAndUpdateEditedPosition(uiState.editedPositionMs - 5_000L)
+                        }
+                        NudgeChip("-1秒", Modifier.weight(1f)) {
+                            exoPlayer.pause()
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            seekAndUpdateEditedPosition(uiState.editedPositionMs - 1_000L)
+                        }
+                        NudgeChip("-0.2秒", Modifier.weight(1.1f)) {
+                            exoPlayer.pause()
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            seekAndUpdateEditedPosition(uiState.editedPositionMs - 200L)
+                        }
+                        NudgeChip("+0.2秒", Modifier.weight(1.1f)) {
+                            exoPlayer.pause()
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            seekAndUpdateEditedPosition(uiState.editedPositionMs + 200L)
+                        }
+                        NudgeChip("+1秒", Modifier.weight(1f)) {
+                            exoPlayer.pause()
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            seekAndUpdateEditedPosition(uiState.editedPositionMs + 1_000L)
+                        }
+                        NudgeChip("+5秒", Modifier.weight(1f)) {
+                            exoPlayer.pause()
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            seekAndUpdateEditedPosition(uiState.editedPositionMs + 5_000L)
+                        }
+                    }
+
+                    // 5. 剪映风格多视频胶片时间轴（拖动切换 CLOSEST_SYNC + 70ms 节流 + 暂缓后台抽帧）
+                    FilmstripTimeline(
+                        segments = uiState.segments,
+                        isMultiSource = activeSourceCount > 1,
+                        selectedSegmentId = uiState.selectedSegmentId,
+                        editedDurationMs = uiState.editedDurationMs,
+                        editedPositionMs = uiState.editedPositionMs,
+                        dpPerSecond = uiState.dpPerSecond,
+                        thumbnailsByUri = uiState.thumbnailsByUri,
+                        onSelectSegment = { segId ->
+                            exoPlayer.pause()
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            viewModel.selectSegment(segId)?.let { (idx, offsetMs) ->
+                                if (exoPlayer.mediaItemCount > idx) exoPlayer.seekTo(idx, offsetMs)
+                            }
+                        },
+                        onAppendVideoClick = { openLocalPicker(true) },
+                        onScrubStart = {
+                            exoPlayer.pause()
+                            viewModel.setScrubbing(true)
+                            exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                        },
+                        onScrubPosition = { editedMs ->
+                            viewModel.updateEditedPosition(editedMs, syncSelectedToPlayhead = true)
+                        },
+                        onScrubThrottledSeek = { editedMs ->
+                            seekExoToEditedMs(editedMs)
+                        },
+                        onScrubFinished = { editedMs ->
+                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            seekExoToEditedMs(editedMs)
+                            viewModel.setScrubbing(false)
+                        }
+                    )
+                }
             }
+
+            // 提交导出后的底部 5 秒非阻塞快捷切换浮条（「选下一个视频」/「留在此页微调」）
+            EnqueuedQuickSwitchBanner(
+                visible = uiState.showQuickSwitchBanner,
+                activeQueueCount = activeQueueCount,
+                onPickNextVideo = {
+                    exoPlayer.pause()
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    viewModel.resetEditorForNextVideo()
+                    openLocalPicker(false)
+                },
+                onStayHere = viewModel::dismissQuickSwitchBanner,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            )
         }
     }
 
@@ -692,7 +741,7 @@ fun MainScreen(
             onDismissRequest = { showExitConfirmDialog = false },
             shape = RoundedCornerShape(18.dp),
             title = { Text("退出当前剪辑？", fontWeight = FontWeight.Bold) },
-            text = { Text("当前有尚未导出的剪辑片段，直接退出将清空本次剪辑进度。") },
+            text = { Text("当前有尚未导出的剪辑片段，直接退出将清空本次前台剪辑进度（已加入后台队列的导出任务仍会继续完成）。") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -714,24 +763,29 @@ fun MainScreen(
         )
     }
 
-    // 导出进度弹窗 & 导出结果卡片
-    ExportStateDialog(
-        exportState = uiState.exportState,
-        onCancelExport = viewModel::cancelExport,
-        onDismiss = viewModel::dismissExportDialog,
-        onPlayOutput = { result ->
-            val playIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(result.outputUri, "video/mp4")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-            val launched = runCatching {
-                context.startActivity(Intent.createChooser(playIntent, "选择播放器播放"))
-            }.isSuccess
-            if (!launched) {
-                Toast.makeText(context, "未找到可用的视频播放器，请到系统相册查看", Toast.LENGTH_SHORT).show()
-            }
-        }
-    )
+    // 顶部「导出任务」胶囊点击弹出的非阻塞导出任务队列抽屉（ModalBottomSheet）
+    if (uiState.showExportQueueSheet) {
+        ExportQueueBottomSheet(
+            tasks = exportTasks,
+            onCancelRunningTask = viewModel::cancelExportTask,
+            onRemoveQueuedTask = viewModel::removeQueuedExportTask,
+            onClearFinishedTasks = viewModel::clearFinishedExportTasks,
+            onPlayOutput = { result ->
+                exoPlayer.pause()
+                val playIntent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(result.outputUri, "video/mp4")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                val launched = runCatching {
+                    context.startActivity(Intent.createChooser(playIntent, "选择播放器播放"))
+                }.isSuccess
+                if (!launched) {
+                    Toast.makeText(context, "未找到可用的视频播放器，请到系统相册查看", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismiss = viewModel::closeExportQueueSheet
+        )
+    }
 }
 
 @Composable

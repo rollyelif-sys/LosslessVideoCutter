@@ -85,14 +85,32 @@ data class ExportResult(
     val sourceVideoCount: Int = 1
 )
 
-sealed interface ExportState {
-    data object Idle : ExportState
-    data class Exporting(
-        val progress: Float,
-        val currentSegment: Int,
-        val totalSegments: Int
-    ) : ExportState
-
-    data class Success(val result: ExportResult) : ExportState
-    data class Error(val message: String) : ExportState
+enum class ExportTaskStatus {
+    QUEUED,
+    RUNNING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
 }
+
+/**
+ * 不可变导出任务快照（与前台编辑器状态彻底解耦）。
+ */
+data class ExportTask(
+    val taskId: String,
+    val title: String,
+    val primaryVideoInfo: VideoInfo,
+    val totalOriginalSizeBytes: Long,
+    val segments: List<VideoSegment>,
+    val coverSourceUri: Uri?,
+    val coverKeyframeUs: Long?,
+    val estimatedDurationMs: Long,
+    val estimatedSizeBytes: Long,
+    val status: ExportTaskStatus = ExportTaskStatus.QUEUED,
+    val progress: Float = 0f,
+    val currentSegment: Int = 1,
+    val totalSegments: Int = 1,
+    val result: ExportResult? = null,
+    val errorMessage: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
