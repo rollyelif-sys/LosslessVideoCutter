@@ -297,6 +297,41 @@ class ExportForegroundService : Service() {
         stopSelf()
     }
 
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout()
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout()
+    }
+
+    private fun handleForegroundTimeout() {
+        postTimeoutPauseNotification()
+        stopForegroundAndSelf()
+    }
+
+    private fun postTimeoutPauseNotification() {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            3,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_video_cut)
+            .setContentTitle("后台导出服务已达系统时长上限")
+            .setContentText("已安全暂停前台保活服务，点击返回应用可查看或继续导出队列")
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(contentPendingIntent)
+            .build()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.notify(SUMMARY_NOTIFICATION_ID, notification) }
+    }
+
     override fun onDestroy() {
         observeJob?.cancel()
         releaseWakeLockQuietly()

@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- 100% 离线运行：不申请任何网络权限 -->
+    <!-- 100% 离线运行：不申请任何网络权限，并显式移除 Media3 依赖合并带入的冗余 ACCESS_NETWORK_STATE -->
+    <uses-permission
+        android:name="android.permission.ACCESS_NETWORK_STATE"
+        tools:node="remove" />
     <!-- 应用内本地 MediaStore 视频查询权限（兼容 Android 14+「仅允许部分访问」） -->
     <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
