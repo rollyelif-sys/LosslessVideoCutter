@@ -11,6 +11,7 @@ import android.os.Process
 import android.provider.MediaStore
 import android.util.LruCache
 import android.util.Size
+import com.lossless.videocutter.util.CrashLogger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -44,6 +45,9 @@ object LocalVideoRepository {
 
     private const val MAIN_USER_ZERO_PREFIX = "/storage/emulated/0/"
     const val APP_EXPORT_FOLDER_NAME = MediaStoreExporter.OUTPUT_SUBFOLDER
+
+    @Volatile
+    private var lastThumbErrMs: Long = 0L
 
     private val thumbnailCache = object : LruCache<Long, Bitmap>(12 * 1024) {
         override fun sizeOf(key: Long, value: Bitmap): Int {
@@ -196,6 +200,8 @@ object LocalVideoRepository {
                     )
                 }
             }
+        }.onFailure { t ->
+            CrashLogger.recordNonFatal("LocalVideoQuery", t)
         }
 
         val nonUserZeroItems = allItems.filter { !it.isMainUserZeroStorage && !it.isAppExportedVideo }
@@ -261,7 +267,12 @@ object LocalVideoRepository {
                             null
                         }
                     }
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastThumbErrMs > 10_000L) {
+                        lastThumbErrMs = now
+                        CrashLogger.recordNonFatal("LocalVideoThumb", t)
+                    }
                     null
                 } finally {
                     runCatching { retriever.release() }

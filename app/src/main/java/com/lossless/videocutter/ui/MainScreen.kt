@@ -20,6 +20,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,21 +31,25 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -67,7 +72,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -79,6 +87,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.ScrubbingModeParameters
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.lossless.videocutter.engine.ExportQueueManager
 import com.lossless.videocutter.model.ExportAction
@@ -158,6 +167,7 @@ private fun requiredVideoPermissions(): Array<String> {
 }
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
     incomingVideoUri: Uri? = null,
@@ -173,6 +183,11 @@ fun MainScreen(
 
     var showCoverDialog by remember { mutableStateOf(false) }
     var showLocalPickerDialog by remember { mutableStateOf(false) }
+    var showFineTuneBar by remember { mutableStateOf(false) }
+    var showToolsSheet by remember { mutableStateOf(false) }
+    var showReorderSheet by remember { mutableStateOf(false) }
+    var showVideoInfoDialog by remember { mutableStateOf(false) }
+    var showFullscreenPreview by remember { mutableStateOf(false) }
     var pickerOpenSession by remember { mutableIntStateOf(0) }
     var showExitConfirmDialog by remember { mutableStateOf(false) }
     var isAppendPickerMode by remember { mutableStateOf(false) }
@@ -315,6 +330,12 @@ fun MainScreen(
     }
     SideEffect {
         playerRef.value = exoPlayer
+    }
+
+    fun runWithPlayer(action: (ExoPlayer) -> Unit) {
+        if (isPlayerReleased) return
+        runCatching { action(exoPlayer) }
+            .onFailure { CrashLogger.recordNonFatal("MainScreen.Player", it) }
     }
 
     val triggerBatchCleanSourceVideos: (List<ExportTask>, Boolean) -> Unit = { targetTasks, isAutoTrigger ->
@@ -465,7 +486,7 @@ fun MainScreen(
 
     // 防误触系统侧滑返回：有剪辑进度时二次确认，防止滑时间轴时误退丢失工程
     BackHandler(enabled = hasUnsavedEdits) {
-        exoPlayer.pause()
+        runWithPlayer { it.pause() }
         showExitConfirmDialog = true
     }
 
@@ -492,13 +513,15 @@ fun MainScreen(
                 viewModel.setAppForegroundState(true)
             } else if (event == Lifecycle.Event.ON_PAUSE) {
                 viewModel.setAppForegroundState(false)
-                exoPlayer.pause()
                 scrubSeekFlow.value = null
                 wasPlayingBeforeScrub = false
                 isScrubbing = false
                 viewModel.setScrubbing(false)
-                exoPlayer.setScrubbingModeEnabled(false)
-                exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                runWithPlayer {
+                    it.pause()
+                    it.setScrubbingModeEnabled(false)
+                    it.setSeekParameters(SeekParameters.EXACT)
+                }
             } else if (event == Lifecycle.Event.ON_STOP) {
                 viewModel.flushDraftImmediately()
                 viewModel.performAutoCleanOnExitIfEnabled()
@@ -523,8 +546,10 @@ fun MainScreen(
     LaunchedEffect(playlistSignature) {
         val segments = uiState.segments
         if (segments.isEmpty()) {
-            exoPlayer.stop()
-            exoPlayer.clearMediaItems()
+            runWithPlayer {
+                it.stop()
+                it.clearMediaItems()
+            }
         } else {
             val mediaItems = segments.map { seg ->
                 MediaItem.Builder()
@@ -541,36 +566,39 @@ fun MainScreen(
             val mapping = uiState.mapEditedToSource(uiState.editedPositionMs)
             val startIndex = mapping?.segmentIndex ?: 0
             val startOffsetMs = mapping?.offsetInSegmentMs ?: 0L
-            val wasPlaying = exoPlayer.isPlaying
-
-            exoPlayer.setMediaItems(mediaItems, startIndex, startOffsetMs)
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = wasPlaying
+            runWithPlayer { player ->
+                val wasPlaying = player.isPlaying
+                player.setMediaItems(mediaItems, startIndex, startOffsetMs)
+                player.prepare()
+                player.playWhenReady = wasPlaying
+            }
         }
     }
 
     // 同步静音（原声）状态
     LaunchedEffect(uiState.isMuted) {
-        exoPlayer.volume = if (uiState.isMuted) 0f else 1f
+        runWithPlayer { it.volume = if (uiState.isMuted) 0f else 1f }
     }
 
     // 播放预览循环：拖动期间暂停用 player.currentPosition 反推覆盖 UI
     LaunchedEffect(uiState.isPlaying, playlistSignature) {
-        while (uiState.isPlaying) {
+        while (uiState.isPlaying && !isPlayerReleased) {
             if (!isScrubbing) {
                 val state = viewModel.uiState.value
                 val segments = state.segments
                 if (segments.isEmpty()) {
-                    exoPlayer.pause()
+                    runWithPlayer { it.pause() }
                     break
                 }
-                val itemIdx = exoPlayer.currentMediaItemIndex.coerceIn(0, segments.lastIndex)
-                var prefixMs = 0L
-                for (i in 0 until itemIdx) {
-                    prefixMs += segments[i].durationMs
+                runWithPlayer { player ->
+                    val itemIdx = player.currentMediaItemIndex.coerceIn(0, segments.lastIndex)
+                    var prefixMs = 0L
+                    for (i in 0 until itemIdx) {
+                        prefixMs += segments[i].durationMs
+                    }
+                    val inClipMs = player.currentPosition.coerceIn(0L, segments[itemIdx].durationMs.coerceAtLeast(0L))
+                    viewModel.updateEditedPosition(prefixMs + inClipMs, syncSelectedToPlayhead = true)
                 }
-                val inClipMs = exoPlayer.currentPosition.coerceIn(0L, segments[itemIdx].durationMs)
-                viewModel.updateEditedPosition(prefixMs + inClipMs, syncSelectedToPlayhead = true)
             }
             delay(45L)
         }
@@ -619,7 +647,7 @@ fun MainScreen(
     }
 
     val openLocalPicker: (appendMode: Boolean) -> Unit = { appendMode ->
-        exoPlayer.pause()
+        runWithPlayer { it.pause() }
         isAppendPickerMode = appendMode
         pickerOpenSession++
         val (hasAccess, isPartial) = checkVideoReadAccess(context)
@@ -639,47 +667,31 @@ fun MainScreen(
                 exportMode = uiState.exportMode,
                 segmentCount = uiState.segments.size,
                 editedDurationMs = uiState.editedDurationMs,
-                deletedDurationMs = uiState.deletedDurationMs,
                 estimatedOutputBytes = uiState.estimatedOutputBytes,
-                hasCover = uiState.coverKeyframeUs != null,
-                isMuted = uiState.isMuted,
-                extraRotationDegrees = uiState.extraRotationDegrees,
-                isCapturingCover = uiState.isCapturingCover,
+                isFineTuneExpanded = showFineTuneBar,
                 canSplit = uiState.canSplit,
                 canDelete = uiState.canDelete,
-                canMoveLeft = uiState.canMoveLeft,
-                canMoveRight = uiState.canMoveRight,
-                canReverseOrder = uiState.canReverseOrder,
                 canExport = uiState.primaryVideoInfo != null &&
                     uiState.segments.isNotEmpty() &&
                     !uiState.isLoadingVideo,
                 onSplit = {
-                    exoPlayer.pause()
+                    runWithPlayer { it.pause() }
                     viewModel.splitAtPlayhead()
                 },
                 onDelete = {
-                    exoPlayer.pause()
+                    runWithPlayer { it.pause() }
                     viewModel.deleteSelectedSegment()
                 },
-                onMoveLeft = {
-                    exoPlayer.pause()
-                    viewModel.moveSelectedSegmentLeft()
+                onToggleFineTune = {
+                    showFineTuneBar = !showFineTuneBar
                 },
-                onMoveRight = {
-                    exoPlayer.pause()
-                    viewModel.moveSelectedSegmentRight()
+                onOpenToolsSheet = {
+                    runWithPlayer { it.pause() }
+                    showToolsSheet = true
                 },
-                onReverseOrder = {
-                    exoPlayer.pause()
-                    viewModel.reverseSegmentsOrder()
-                },
-                onCoverClick = {
-                    exoPlayer.pause()
-                    if (uiState.coverKeyframeUs == null) {
-                        viewModel.setCoverFromCurrentPlayhead()
-                    } else {
-                        showCoverDialog = true
-                    }
+                onOpenReorderSheet = {
+                    runWithPlayer { it.pause() }
+                    showReorderSheet = true
                 },
                 onExport = {
                     // 注意：不暂停前台 ExoPlayer，保持边剪边导立即可操作
@@ -704,6 +716,21 @@ fun MainScreen(
             }
         }
 
+        val togglePlayback: () -> Unit = {
+            runWithPlayer { player ->
+                if (player.isPlaying) {
+                    player.pause()
+                } else {
+                    player.setScrubbingModeEnabled(false)
+                    player.setSeekParameters(SeekParameters.EXACT)
+                    val curPos = viewModel.uiState.value.editedPositionMs
+                    val startPos = if (curPos >= uiState.editedDurationMs - 50L) 0L else curPos
+                    seekAndUpdateEditedPosition(startPos)
+                    player.play()
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -713,34 +740,27 @@ fun MainScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 val activeSourceCount = remember(uiState.segments) {
                     uiState.segments.map { it.sourceUri }.distinct().size
                 }
 
-                // 1. 顶部视频信息栏 + 导出模式动态标签 + 常驻「导出任务」状态胶囊
+                // 1. 极简单行顶栏（~42dp，释放 ~100dp 空间给主预览区）
                 VideoInfoHeader(
                     primaryVideo = uiState.primaryVideoInfo,
                     sourceCount = activeSourceCount,
                     exportMode = uiState.exportMode,
                     outlierSegmentCount = uiState.specAnalysis.outlierSegmentCount,
-                    totalOriginalDurationMs = uiState.totalOriginalDurationMs,
-                    totalOriginalSizeBytes = uiState.totalOriginalSizeBytes,
                     isLoading = uiState.isLoadingVideo,
                     exportTasks = exportTasks,
                     recentAllCompletedHighlight = uiState.recentAllCompletedHighlight,
                     onOpenSpecOutlierSheet = viewModel::openSpecOutlierSheet,
+                    onOpenVideoInfoDialog = { showVideoInfoDialog = true },
                     onOpenExportQueue = viewModel::openExportQueueSheet,
                     onOpenSettings = viewModel::openSettingsSheet,
-                    onOpenLocalPickerNew = { openLocalPicker(false) },
-                    onOpenLocalPickerAppend = { openLocalPicker(true) },
-                    onPickFromSaf = {
-                        exoPlayer.pause()
-                        isAppendPickerMode = uiState.primaryVideoInfo != null
-                        openSafLauncher.launch(arrayOf("video/mp4", "video/*"))
-                    }
+                    onOpenLocalPickerNew = { openLocalPicker(false) }
                 )
 
                 if (uiState.primaryVideoInfo == null) {
@@ -785,30 +805,33 @@ fun MainScreen(
                         }
                     }
                 } else {
-                    // 2. 视频预览窗口（默认 SurfaceView 降低 GPU 合成延迟）
+                    // 2. 大主视频预览区（weight(1f) + heightIn(min = 240.dp)，点击画面切换播放/暂停，底边 3dp 极细进度条，右下角全屏按钮）
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Color.Black),
+                            .heightIn(min = 240.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.Black)
+                            .clickable(onClick = togglePlayback),
                         contentAlignment = Alignment.Center
                     ) {
                         AndroidView(
                             factory = { ctx ->
                                 PlayerView(ctx).apply {
                                     useController = false
+                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                                     layoutParams = FrameLayout.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
-                                    if (!isPlayerReleased) {
+                                    if (!isPlayerReleased && !showFullscreenPreview) {
                                         player = exoPlayer
                                     }
                                 }
                             },
                             update = { view ->
-                                val target = if (isPlayerReleased) null else exoPlayer
+                                val target = if (isPlayerReleased || showFullscreenPreview) null else exoPlayer
                                 if (view.player !== target) {
                                     runCatching { view.player = target }
                                 }
@@ -840,45 +863,80 @@ fun MainScreen(
                                 )
                             }
                         }
+
+                        // 右下角半透明全屏预览按钮
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.Black.copy(alpha = 0.55f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 8.dp, bottom = 10.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showFullscreenPreview = true }
+                        ) {
+                            Text(
+                                text = "⛶ 全屏",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+
+                        // 紧贴预览区底边的 3dp 极细播放进度指示条
+                        val safeDur = uiState.editedDurationMs.coerceAtLeast(1L)
+                        val curPos = if (isScrubbing) scrubbingPositionMs else uiState.editedPositionMs
+                        val progressFraction = (curPos.toFloat() / safeDur.toFloat()).coerceIn(0f, 1f)
+                        LinearProgressIndicator(
+                            progress = { progressFraction },
+                            color = Color(0xFFFACC15),
+                            trackColor = Color.White.copy(alpha = 0.2f),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(3.dp)
+                        )
                     }
 
-                    // 2.5 独立主进度条（lambda 隔离高频重组 + Media3 Scrubbing 模式丝滑拖动）
-                    CompactScrubSlider(
-                        durationMs = uiState.editedDurationMs,
-                        positionProvider = {
-                            if (isScrubbing) scrubbingPositionMs else uiState.editedPositionMs
-                        },
-                        onScrubStart = startScrub,
-                        onScrubChange = updateScrub,
-                        onScrubFinished = {
-                            finishScrub(scrubbingPositionMs)
-                        }
-                    )
-
-                    // 3. 播控栏（撤销 / 重做 · 播放/暂停与 0.1s 时间 · 原声与轨道缩放）
+                    // 3. 单行紧凑播控 + 关键帧步进栏（~38dp，将原 5 行收口为 1 行）
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(38.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            CompactActionBtn(
-                                label = "撤销",
-                                enabled = uiState.canUndo,
-                                onClick = {
-                                    exoPlayer.pause()
-                                    viewModel.undo()
+                        CompactActionBtn(
+                            label = "↶",
+                            enabled = uiState.canUndo,
+                            onClick = {
+                                runWithPlayer { it.pause() }
+                                viewModel.undo()
+                            }
+                        )
+                        CompactActionBtn(
+                            label = "↷",
+                            enabled = uiState.canRedo,
+                            onClick = {
+                                runWithPlayer { it.pause() }
+                                viewModel.redo()
+                            }
+                        )
+                        CompactActionBtn(
+                            label = "⏮",
+                            enabled = true,
+                            onClick = {
+                                runWithPlayer {
+                                    it.pause()
+                                    it.setScrubbingModeEnabled(false)
+                                    it.setSeekParameters(SeekParameters.EXACT)
                                 }
-                            )
-                            CompactActionBtn(
-                                label = "重做",
-                                enabled = uiState.canRedo,
-                                onClick = {
-                                    exoPlayer.pause()
-                                    viewModel.redo()
+                                val currentMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
+                                viewModel.stepToPreviousKeyframe(currentMs)?.let { targetMs ->
+                                    seekAndUpdateEditedPosition(targetMs)
                                 }
-                            )
-                        }
+                            }
+                        )
 
                         PlaybackTimePill(
                             isPlaying = uiState.isPlaying,
@@ -886,176 +944,53 @@ fun MainScreen(
                             positionProvider = {
                                 if (isScrubbing) scrubbingPositionMs else uiState.editedPositionMs
                             },
-                            onTogglePlay = {
-                                if (exoPlayer.isPlaying) {
-                                    exoPlayer.pause()
-                                } else {
-                                    exoPlayer.setScrubbingModeEnabled(false)
-                                    exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                                    val curPos = viewModel.uiState.value.editedPositionMs
-                                    val startPos = if (curPos >= uiState.editedDurationMs - 50L) {
-                                        0L
-                                    } else {
-                                        curPos
-                                    }
-                                    seekAndUpdateEditedPosition(startPos)
-                                    exoPlayer.play()
-                                }
-                            }
+                            onTogglePlay = togglePlayback,
+                            modifier = Modifier.weight(1f)
                         )
 
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            CompactActionBtn(
-                                label = if (uiState.isMuted) "静音" else "原声",
-                                enabled = true,
-                                onClick = viewModel::toggleMute
-                            )
-                            CompactActionBtn(
-                                label = "−",
-                                enabled = true,
-                                onClick = viewModel::zoomOut
-                            )
-                            CompactActionBtn(
-                                label = "+",
-                                enabled = true,
-                                onClick = viewModel::zoomIn
-                            )
-                        }
-                    }
-
-                    // 3.5 无损实用工具条（无损旋转 90° / 当前帧原画截图 / 提取纯音频 .m4a / 每段独立导出）
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val rotLabel = if (uiState.extraRotationDegrees == 0) {
-                            "↻ 旋转90°"
-                        } else {
-                            "↻ +${uiState.extraRotationDegrees}°"
-                        }
-                        NudgeChip(rotLabel, Modifier.weight(1f)) {
-                            viewModel.rotateVideoClockwise90()
-                        }
-                        NudgeChip(
-                            label = if (uiState.isCapturingSnapshot) "截图中…" else "原画截图",
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            exoPlayer.pause()
-                            val curMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
-                            viewModel.captureOriginalFrameSnapshot(curMs)
-                        }
-                        NudgeChip("提取音频", Modifier.weight(1f)) {
-                            viewModel.enqueueAudioOnlyExport()
-                        }
-                        if (uiState.segments.size >= 2) {
-                            NudgeChip("独立导${uiState.segments.size}段", Modifier.weight(1.1f)) {
-                                viewModel.enqueueSeparateSegmentsExport()
-                            }
-                        }
-                    }
-
-                    // 4. 关键帧步进 + 亚秒级精准微调栏
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        FilledTonalButton(
+                        CompactActionBtn(
+                            label = "⏭",
+                            enabled = true,
                             onClick = {
-                                exoPlayer.pause()
-                                exoPlayer.setScrubbingModeEnabled(false)
-                                exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                                val currentMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
-                                viewModel.stepToPreviousKeyframe(currentMs)?.let { targetMs ->
-                                    seekAndUpdateEditedPosition(targetMs)
+                                runWithPlayer {
+                                    it.pause()
+                                    it.setScrubbingModeEnabled(false)
+                                    it.setSeekParameters(SeekParameters.EXACT)
                                 }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(34.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = Color(0xFF0C4A6E),
-                                contentColor = Color(0xFF7DD3FC)
-                            )
-                        ) {
-                            Text(
-                                text = "⏮ 上一关键帧",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-
-                        FilledTonalButton(
-                            onClick = {
-                                exoPlayer.pause()
-                                exoPlayer.setScrubbingModeEnabled(false)
-                                exoPlayer.setSeekParameters(SeekParameters.EXACT)
                                 val currentMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
                                 viewModel.stepToNextKeyframe(currentMs)?.let { targetMs ->
                                     seekAndUpdateEditedPosition(targetMs)
                                 }
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(34.dp),
-                            shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                            colors = ButtonDefaults.filledTonalButtonColors(
-                                containerColor = Color(0xFF0C4A6E),
-                                contentColor = Color(0xFF7DD3FC)
-                            )
-                        ) {
-                            Text(
-                                text = "下一关键帧 ⏭",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                            }
+                        )
+                        CompactActionBtn(
+                            label = if (uiState.isMuted) "🔇" else "🔊",
+                            enabled = true,
+                            onClick = viewModel::toggleMute
+                        )
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        NudgeChip("-5秒", Modifier.weight(1f)) {
-                            exoPlayer.pause()
-                            exoPlayer.setScrubbingModeEnabled(false)
-                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                            seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs - 5_000L)
-                        }
-                        NudgeChip("-1秒", Modifier.weight(1f)) {
-                            exoPlayer.pause()
-                            exoPlayer.setScrubbingModeEnabled(false)
-                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                            seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs - 1_000L)
-                        }
-                        NudgeChip("-0.2秒", Modifier.weight(1.1f)) {
-                            exoPlayer.pause()
-                            exoPlayer.setScrubbingModeEnabled(false)
-                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                            seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs - 200L)
-                        }
-                        NudgeChip("+0.2秒", Modifier.weight(1.1f)) {
-                            exoPlayer.pause()
-                            exoPlayer.setScrubbingModeEnabled(false)
-                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                            seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs + 200L)
-                        }
-                        NudgeChip("+1秒", Modifier.weight(1f)) {
-                            exoPlayer.pause()
-                            exoPlayer.setScrubbingModeEnabled(false)
-                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                            seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs + 1_000L)
-                        }
-                        NudgeChip("+5秒", Modifier.weight(1f)) {
-                            exoPlayer.pause()
-                            exoPlayer.setScrubbingModeEnabled(false)
-                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
-                            seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs + 5_000L)
+                    // 4. 按需折叠的亚秒级精调栏（点击底部「精调」时临时展开，再点即收起）
+                    AnimatedVisibility(visible = showFineTuneBar) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val nudgeBy: (Long) -> Unit = { deltaMs ->
+                                runWithPlayer {
+                                    it.pause()
+                                    it.setScrubbingModeEnabled(false)
+                                    it.setSeekParameters(SeekParameters.EXACT)
+                                }
+                                seekAndUpdateEditedPosition(viewModel.uiState.value.editedPositionMs + deltaMs)
+                            }
+                            NudgeChip("-5秒", Modifier.weight(1f)) { nudgeBy(-5_000L) }
+                            NudgeChip("-1秒", Modifier.weight(1f)) { nudgeBy(-1_000L) }
+                            NudgeChip("-0.2秒", Modifier.weight(1.1f)) { nudgeBy(-200L) }
+                            NudgeChip("+0.2秒", Modifier.weight(1.1f)) { nudgeBy(200L) }
+                            NudgeChip("+1秒", Modifier.weight(1f)) { nudgeBy(1_000L) }
+                            NudgeChip("+5秒", Modifier.weight(1f)) { nudgeBy(5_000L) }
                         }
                     }
 
@@ -1078,11 +1013,15 @@ fun MainScreen(
                         dpPerSecond = uiState.dpPerSecond,
                         onDpPerSecondChange = viewModel::setDpPerSecond,
                         onSelectSegment = { segId ->
-                            exoPlayer.pause()
-                            exoPlayer.setScrubbingModeEnabled(false)
-                            exoPlayer.setSeekParameters(SeekParameters.EXACT)
+                            runWithPlayer {
+                                it.pause()
+                                it.setScrubbingModeEnabled(false)
+                                it.setSeekParameters(SeekParameters.EXACT)
+                            }
                             viewModel.selectSegment(segId)?.let { (idx, offsetMs) ->
-                                if (exoPlayer.mediaItemCount > idx) exoPlayer.seekTo(idx, offsetMs)
+                                runWithPlayer {
+                                    if (it.mediaItemCount > idx && idx >= 0) it.seekTo(idx, offsetMs.coerceAtLeast(0L))
+                                }
                             }
                         },
                         onAppendVideoClick = { openLocalPicker(true) },
@@ -1100,9 +1039,11 @@ fun MainScreen(
                 autoCleanSourceAfterExport = uiState.autoCleanSourceAfterExport,
                 onToggleAutoCleanSourceAfterExport = viewModel::setAutoCleanSourceAfterExport,
                 onPickNextVideo = {
-                    exoPlayer.pause()
-                    exoPlayer.stop()
-                    exoPlayer.clearMediaItems()
+                    runWithPlayer {
+                        it.pause()
+                        it.stop()
+                        it.clearMediaItems()
+                    }
                     viewModel.resetEditorForNextVideo()
                     openLocalPicker(false)
                 },
@@ -1193,7 +1134,7 @@ fun MainScreen(
             onRemoveQueuedTask = viewModel::removeQueuedExportTask,
             onClearFinishedTasks = viewModel::clearFinishedExportTasks,
             onPlayOutput = { result ->
-                exoPlayer.pause()
+                runWithPlayer { it.pause() }
                 val mime = if (result.exportAction == ExportAction.AUDIO_ONLY_M4A) "audio/mp4" else "video/mp4"
                 val playIntent = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(result.outputUri, mime)
@@ -1261,7 +1202,7 @@ fun MainScreen(
         SpecOutlierBottomSheet(
             analysis = uiState.specAnalysis,
             onRemoveOutliers = {
-                exoPlayer.pause()
+                runWithPlayer { it.pause() }
                 viewModel.removeOutlierSegments()
             },
             onSplitBySpecToQueue = viewModel::enqueueSplitBySpecTasks,
@@ -1322,7 +1263,7 @@ fun MainScreen(
 
                     if (recoverableIntentSender != null && needPermissionUri != null) {
                         if (deletedUris.isNotEmpty()) {
-                            exoPlayer.pause()
+                            runWithPlayer { it.pause() }
                             viewModel.onSourceVideosCleaned(emptyList(), deletedUris)
                         }
                         pendingRecoverableDeleteQueue = Triple(taskIds, needPermissionUri!!, remainingAfterNeed)
@@ -1330,7 +1271,7 @@ fun MainScreen(
                             IntentSenderRequest.Builder(recoverableIntentSender!!).build()
                         )
                     } else if (deletedUris.isNotEmpty()) {
-                        exoPlayer.pause()
+                        runWithPlayer { it.pause() }
                         viewModel.onSourceVideosCleaned(taskIds, deletedUris)
                         viewModel.showToastMessage("已将 ${deletedUris.size} 个源视频移入回收站")
                     } else {
@@ -1340,6 +1281,301 @@ fun MainScreen(
             },
             onDismiss = { legacyDeleteRequest = null }
         )
+    }
+
+    // 底部「工具」抽屉：收纳无损旋转90° / 原画截图 / 提取纯音频 / 每段独立导出 / 设封面 / SAF 系统文件导入
+    if (showToolsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showToolsSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "无损实用工具",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val rotLabel = if (uiState.extraRotationDegrees == 0) {
+                        "↻ 无损旋转 90°"
+                    } else {
+                        "↻ 已旋转 +${uiState.extraRotationDegrees}°"
+                    }
+                    FilledTonalButton(
+                        onClick = { viewModel.rotateVideoClockwise90() },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(rotLabel, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showToolsSheet = false
+                            runWithPlayer { it.pause() }
+                            val curMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
+                            viewModel.captureOriginalFrameSnapshot(curMs)
+                        },
+                        enabled = !uiState.isCapturingSnapshot,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            if (uiState.isCapturingSnapshot) "截图中…" else "📷 原画截图",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            showToolsSheet = false
+                            viewModel.enqueueAudioOnlyExport()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("🎵 提取纯音频 .m4a", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            showToolsSheet = false
+                            runWithPlayer { it.pause() }
+                            if (uiState.coverKeyframeUs == null) {
+                                viewModel.setCoverFromCurrentPlayhead()
+                            } else {
+                                showCoverDialog = true
+                            }
+                        },
+                        enabled = !uiState.isCapturingCover,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            if (uiState.coverKeyframeUs == null) "🖼 设当前帧为封面" else "🖼 管理封面",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                if (uiState.segments.size >= 2) {
+                    FilledTonalButton(
+                        onClick = {
+                            showToolsSheet = false
+                            viewModel.enqueueSeparateSegmentsExport()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "✂ 每段独立导出（共 ${uiState.segments.size} 个无损文件入队）",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        showToolsSheet = false
+                        runWithPlayer { it.pause() }
+                        isAppendPickerMode = uiState.primaryVideoInfo != null
+                        openSafLauncher.launch(arrayOf("video/mp4", "video/*"))
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "📂 从系统文件管理器导入视频 (SAF)",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+        }
+    }
+
+    // 多段排序抽屉（点击底栏「⇅ 排序」弹出，不再常驻占高）
+    if (showReorderSheet && uiState.segments.size > 1) {
+        ModalBottomSheet(
+            onDismissRequest = { showReorderSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = "片段顺序调整（共 ${uiState.segments.size} 段）",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            runWithPlayer { it.pause() }
+                            viewModel.moveSelectedSegmentLeft()
+                        },
+                        enabled = uiState.canMoveLeft,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("◀ 单段前移", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            runWithPlayer { it.pause() }
+                            viewModel.moveSelectedSegmentRight()
+                        },
+                        enabled = uiState.canMoveRight,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("单段后移 ▶", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        runWithPlayer { it.pause() }
+                        viewModel.reverseSegmentsOrder()
+                    },
+                    enabled = uiState.canReverseOrder,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("⇅ 一键翻转全部片段顺序", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    // 顶栏「i」视频原片信息详情弹窗
+    if (showVideoInfoDialog) {
+        val pv = uiState.primaryVideoInfo
+        if (pv != null) {
+            val activeSourceCount = uiState.segments.map { it.sourceUri }.distinct().size
+            AlertDialog(
+                onDismissRequest = { showVideoInfoDialog = false },
+                shape = RoundedCornerShape(18.dp),
+                title = { Text("视频源信息", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("主文件：${pv.displayName}", style = MaterialTheme.typography.bodySmall)
+                        Text("源视频数量：$activeSourceCount 个", style = MaterialTheme.typography.bodySmall)
+                        Text("分辨率：${pv.effectiveWidth} × ${pv.effectiveHeight}", style = MaterialTheme.typography.bodySmall)
+                        Text("原总时长：${FormatUtils.formatTimePrecise(uiState.totalOriginalDurationMs)}", style = MaterialTheme.typography.bodySmall)
+                        Text("原总大小：${FormatUtils.formatFileSizeMb(uiState.totalOriginalSizeBytes)}", style = MaterialTheme.typography.bodySmall)
+                        if (pv.averageBitrateBps > 0L) {
+                            Text("平均码率：${FormatUtils.formatBitrateMbps(pv.averageBitrateBps)}", style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (!pv.videoMime.isNullOrBlank()) {
+                            Text("视频编码：${pv.videoMime}", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { showVideoInfoDialog = false },
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("关闭")
+                    }
+                }
+            )
+        }
+    }
+
+    // 全屏沉浸式预览弹窗（弹出时主编辑页 PlayerView 自动让出 player，退出时归还）
+    if (showFullscreenPreview && uiState.primaryVideoInfo != null) {
+        Dialog(
+            onDismissRequest = { showFullscreenPreview = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .clickable {
+                        runWithPlayer { p -> if (p.isPlaying) p.pause() else p.play() }
+                    }
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            useController = false
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            layoutParams = FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            if (!isPlayerReleased) {
+                                player = exoPlayer
+                            }
+                        }
+                    },
+                    update = { view ->
+                        val target = if (isPlayerReleased) null else exoPlayer
+                        if (view.player !== target) {
+                            runCatching { view.player = target }
+                        }
+                    },
+                    onRelease = { view ->
+                        runCatching { view.player = null }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            rotationZ = uiState.extraRotationDegrees.toFloat()
+                        }
+                )
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color.Black.copy(alpha = 0.65f),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .statusBarsPadding()
+                        .padding(14.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { showFullscreenPreview = false }
+                ) {
+                    Text(
+                        text = "✕ 退出全屏",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1412,58 +1648,32 @@ private suspend fun handleCleanSourceVideosBatch(
 }
 
 @Composable
-private fun CompactScrubSlider(
-    durationMs: Long,
-    positionProvider: () -> Long,
-    onScrubStart: () -> Unit,
-    onScrubChange: (Long) -> Unit,
-    onScrubFinished: () -> Unit
-) {
-    val safeDuration = durationMs.coerceAtLeast(1L)
-    val currentPos = positionProvider().coerceIn(0L, safeDuration)
-    val fraction = (currentPos.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
-
-    Slider(
-        value = fraction,
-        onValueChange = { newFraction ->
-            onScrubStart()
-            onScrubChange((newFraction * safeDuration).toLong())
-        },
-        onValueChangeFinished = onScrubFinished,
-        colors = SliderDefaults.colors(
-            thumbColor = Color(0xFFFACC15),
-            activeTrackColor = Color(0xFFFACC15),
-            inactiveTrackColor = Color(0xFF334155)
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(28.dp)
-    )
-}
-
-@Composable
 private fun PlaybackTimePill(
     isPlaying: Boolean,
     editedDurationMs: Long,
     positionProvider: () -> Long,
-    onTogglePlay: () -> Unit
+    onTogglePlay: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val currentPosMs = positionProvider()
     FilledTonalButton(
         onClick = onTogglePlay,
         shape = RoundedCornerShape(50),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
         colors = ButtonDefaults.filledTonalButtonColors(
             containerColor = Color(0xFF1E293B),
             contentColor = Color.White
-        )
+        ),
+        modifier = modifier.height(34.dp)
     ) {
         val icon = if (isPlaying) "⏸ " else "▶ "
         Text(
             text = "$icon${FormatUtils.formatTimePrecise(currentPosMs)} / ${FormatUtils.formatTimePrecise(editedDurationMs)}",
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
         )
     }
 }

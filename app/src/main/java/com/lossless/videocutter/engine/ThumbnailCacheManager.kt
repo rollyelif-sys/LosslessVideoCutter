@@ -143,8 +143,8 @@ object ThumbnailCacheManager {
             return diskHit
         }
 
-        val safeTargetW = targetWidth.coerceIn(64, 180)
-        val safeTargetH = targetHeight.coerceIn(36, 108)
+        val safeTargetW = targetWidth.coerceIn(64, 320)
+        val safeTargetH = targetHeight.coerceIn(64, 320)
 
         // 进入单线程 + Semaphore(1) 抽帧解码通道，拖动预览期间自动挂起让出硬件解码器
         return decodeSemaphore.withPermit {
@@ -211,8 +211,12 @@ object ThumbnailCacheManager {
                 )
             } else {
                 val frame = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                if (frame != null) {
-                    val scaled = Bitmap.createScaledBitmap(frame, targetWidth, targetHeight, true)
+                if (frame != null && frame.width > 0 && frame.height > 0) {
+                    val maxEdge = maxOf(targetWidth, targetHeight).toFloat()
+                    val scale = (maxEdge / maxOf(frame.width, frame.height).toFloat()).coerceAtMost(1f)
+                    val dstW = (frame.width * scale).toInt().coerceAtLeast(1)
+                    val dstH = (frame.height * scale).toInt().coerceAtLeast(1)
+                    val scaled = Bitmap.createScaledBitmap(frame, dstW, dstH, true)
                     if (scaled !== frame) runCatching { frame.recycle() }
                     scaled
                 } else {

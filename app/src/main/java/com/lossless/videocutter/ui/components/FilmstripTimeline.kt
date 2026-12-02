@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.sp
 import com.lossless.videocutter.engine.ThumbnailCacheManager
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.ui.LosslessSyncHint
+import com.lossless.videocutter.util.CrashLogger
 import com.lossless.videocutter.util.FormatUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -77,11 +78,15 @@ import kotlin.math.roundToLong
 
 private val PlayheadYellow = Color(0xFFFACC15)
 private val SyncMarkerCyan = Color(0xFF38BDF8)
-private const val THUMB_TARGET_WIDTH_PX = 160
-private const val THUMB_TARGET_HEIGHT_PX = 90
+private const val THUMB_TARGET_WIDTH_PX = 280
+private const val THUMB_TARGET_HEIGHT_PX = 280
+private const val THUMB_TILE_ASPECT = 1.1f
 private const val MAX_DP_PER_SECOND = 115f
 // 限制时间轴轨道总宽度上限，防止长视频放大时撑爆 Compose Constraints / HWUI 纹理导致闪退
 private const val MAX_SAFE_TRACK_WIDTH_DP = 14_000f
+
+@Volatile
+private var lastTimelineDrawErrMs: Long = 0L
 
 private data class VisibleThumbSlot(
     val sourceUri: Uri,
@@ -222,7 +227,7 @@ fun FilmstripTimeline(
             LaunchedEffect(segments, safeDpPerSecond, viewportWidthPx, lastModifiedByUri) {
                 if (segments.isEmpty()) return@LaunchedEffect
                 delay(350L)
-                val tileWidthPx = with(density) { (60.dp.toPx() * 16f / 9f).coerceAtLeast(36f) }
+                val tileWidthPx = with(density) { (72.dp.toPx() * THUMB_TILE_ASPECT).coerceAtLeast(36f) }
                 val quantStepMs = quantizeStepMsForZoom(safeDpPerSecond)
 
                 snapshotFlow { scrollState.value }
@@ -290,8 +295,8 @@ fun FilmstripTimeline(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(106.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .height(98.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xFF0A0D14))
                         // 多指双指捏合缩放手势（Initial 阶段拦截两指事件，彻底隔离单指滚动与切段误触）
                         .pointerInput(safeEditedDurationMs, viewportWidthPx, minDpPerSecond, safeMaxDpPerSecond) {
@@ -357,8 +362,7 @@ fun FilmstripTimeline(
                         // 1. 顶部时间刻度尺（支持双击一键重置缩放看全貌）
                         Row(
                             modifier = Modifier
-                                .height(26.dp)
-                                .padding(top = 4.dp)
+                                .height(22.dp)
                                 .pointerInput(minDpPerSecond) {
                                     detectTapGestures(
                                         onDoubleTap = {
@@ -381,11 +385,10 @@ fun FilmstripTimeline(
                             Spacer(modifier = Modifier.width(halfViewportWidth))
                         }
 
-                        // 2. 多段视频缩略图轨道 + 末尾「+」追加按钮（剪映同款）
+                        // 2. 多段视频缩略图轨道 + 末尾「+」追加按钮（剪映同款，72dp 清晰高度）
                         Row(
                             modifier = Modifier
-                                .height(68.dp)
-                                .padding(vertical = 4.dp),
+                                .height(72.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Spacer(modifier = Modifier.width(halfViewportWidth))
@@ -719,7 +722,7 @@ private fun ClipThumbnailBlock(
             val drawHeightInt = size.height.roundToInt().coerceAtLeast(1)
             val canvasWidthInt = size.width.roundToInt().coerceAtLeast(1)
 
-            val tileWidthPx = (size.height * 16f / 9f).coerceAtLeast(36f)
+            val tileWidthPx = (size.height * THUMB_TILE_ASPECT).coerceAtLeast(36f)
             val tileCount = ceil(size.width / tileWidthPx).toInt().coerceIn(1, 2000)
             val segDur = segment.durationMs.coerceAtLeast(1L)
             val maxSourceMs = (segment.sourceDurationUs / 1000L - 1L).coerceAtLeast(0L)
@@ -742,11 +745,36 @@ private fun ClipThumbnailBlock(
                 val bmp = ThumbnailCacheManager.getFromMemory(cacheKey)
                 if (bmp != null && !bmp.isRecycled && bmp.width > 0 && bmp.height > 0) {
                     runCatching {
+                        val bmpW = bmp.width
+                        val bmpH = bmp.height
+                        val srcAspect = bmpW.toFloat() / bmpH.toFloat()
+                        val dstAspect = drawW.toFloat() / drawHeightInt.toFloat()
+                        val srcOffset: IntOffset
+                        val srcSize: IntSize
+                        if (srcAspect > dstAspect) {
+                            val cropW = (bmpH * dstAspect).roundToInt().coerceIn(1, bmpW)
+                            val offsetX = ((bmpW - cropW) / 2).coerceAtLeast(0)
+                            srcOffset = IntOffset(offsetX, 0)
+                            srcSize = IntSize(cropW, bmpH)
+                        } else {
+                            val cropH = (bmpW / dstAspect).roundToInt().coerceIn(1, bmpH)
+                            val offsetY = ((bmpH - cropH) / 2).coerceAtLeast(0)
+                            srcOffset = IntOffset(0, offsetY)
+                            srcSize = IntSize(bmpW, cropH)
+                        }
                         drawImage(
                             image = bmp.asImageBitmap(),
+                            srcOffset = srcOffset,
+                            srcSize = srcSize,
                             dstOffset = IntOffset(leftPx, 0),
                             dstSize = IntSize(drawW, drawHeightInt)
                         )
+                    }.onFailure { t ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastTimelineDrawErrMs > 10_000L) {
+                            lastTimelineDrawErrMs = now
+                            CrashLogger.recordNonFatal("TimelineDrawImage", t)
+                        }
                     }
                 }
             }
