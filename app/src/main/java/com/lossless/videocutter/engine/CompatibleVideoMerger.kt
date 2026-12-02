@@ -18,6 +18,7 @@ import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
 import androidx.media3.common.audio.SonicAudioProcessor
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.Crop
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.transformer.Codec
@@ -31,6 +32,7 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.lossless.videocutter.model.NormalizedCropRect
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import kotlinx.coroutines.CancellationException
@@ -82,6 +84,7 @@ object CompatibleVideoMerger {
         muteAudio: Boolean = false,
         extraRotationDegrees: Int = 0,
         hdrToSdr: Boolean = false,
+        cropRect: NormalizedCropRect? = null,
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
     ) {
         if (segments.isEmpty()) {
@@ -89,7 +92,8 @@ object CompatibleVideoMerger {
         }
 
         val normalizedExtraRot = ((extraRotationDegrees % 360) + 360) % 360
-        val spec = computeMergeTargetSpec(segments, sourceInfos, muteAudio, normalizedExtraRot)
+        val effectiveCrop = cropRect?.sanitized()?.takeUnless { it.isFullFrame }
+        val spec = computeMergeTargetSpec(segments, sourceInfos, muteAudio, normalizedExtraRot, effectiveCrop)
         val totalDurationMs = segments.sumOf { it.durationMs }.coerceAtLeast(1L)
 
         val outFile = File(outputPath)
@@ -135,7 +139,7 @@ object CompatibleVideoMerger {
                 handler.post {
                     if (finished.get()) return@post
                     try {
-                        val composition = buildComposition(segments, spec, normalizedExtraRot, hdrToSdr)
+                        val composition = buildComposition(segments, spec, normalizedExtraRot, hdrToSdr, effectiveCrop)
                         val encoderFactory = buildEncoderFactory(context, spec.targetVideoBitrateBps)
 
                         val listener = object : Transformer.Listener {
@@ -219,7 +223,8 @@ object CompatibleVideoMerger {
         segments: List<VideoSegment>,
         spec: MergeTargetSpec,
         extraRotationDegrees: Int,
-        hdrToSdr: Boolean
+        hdrToSdr: Boolean,
+        cropRect: NormalizedCropRect?
     ): Composition {
         val presentation = Presentation.createForWidthAndHeight(
             spec.targetWidth,
@@ -234,6 +239,14 @@ object CompatibleVideoMerger {
                         .setRotationDegrees(-extraRotationDegrees.toFloat())
                         .build()
                 )
+            }
+            if (cropRect != null && !cropRect.isFullFrame) {
+                // Media3 Crop 使用 OpenGL NDC 坐标 [-1f, 1f]（x 左-1右+1，y 底-1顶+1）
+                val leftNdc = (cropRect.left * 2f - 1f).coerceIn(-1f, 0.98f)
+                val rightNdc = (cropRect.right * 2f - 1f).coerceIn(leftNdc + 0.02f, 1f)
+                val topNdc = (1f - cropRect.top * 2f).coerceIn(-0.98f, 1f)
+                val bottomNdc = (1f - cropRect.bottom * 2f).coerceIn(-1f, topNdc - 0.02f)
+                add(Crop(leftNdc, rightNdc, bottomNdc, topNdc))
             }
             add(presentation)
         }
@@ -341,7 +354,8 @@ object CompatibleVideoMerger {
         segments: List<VideoSegment>,
         sourceInfos: Map<Uri, VideoInfo>,
         muteAudio: Boolean,
-        extraRotationDegrees: Int
+        extraRotationDegrees: Int,
+        cropRect: NormalizedCropRect?
     ): MergeTargetSpec {
         var landscapeDurationMs = 0L
         var portraitDurationMs = 0L
@@ -398,8 +412,11 @@ object CompatibleVideoMerger {
 
         val rawTargetW = if (isLandscapeCanvas) bestLong else bestShort
         val rawTargetH = if (isLandscapeCanvas) bestShort else bestLong
-        val targetW = roundDownEven(rawTargetW).coerceAtLeast(16)
-        val targetH = roundDownEven(rawTargetH).coerceAtLeast(16)
+        val (targetW, targetH) = if (cropRect != null && !cropRect.isFullFrame) {
+            cropRect.computeEvenOutputSize(rawTargetW, rawTargetH)
+        } else {
+            roundDownEven(rawTargetW).coerceAtLeast(64) to roundDownEven(rawTargetH).coerceAtLeast(64)
+        }
 
         // 优先检测本机硬件 H.265 (HEVC) 编码器，不支持时自动回退 H.264 (AVC)
         val supportsHwHevc = supportsHardwareHevcEncoder()

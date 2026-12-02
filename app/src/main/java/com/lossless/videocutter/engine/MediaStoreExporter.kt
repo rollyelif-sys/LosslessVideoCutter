@@ -15,6 +15,7 @@ import android.provider.OpenableColumns
 import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportResult
+import com.lossless.videocutter.model.NormalizedCropRect
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.util.AppPreferences
@@ -51,6 +52,7 @@ object MediaStoreExporter {
         coverKeyframeUs: Long? = null,
         muteAudio: Boolean = false,
         extraRotationDegrees: Int = 0,
+        cropRect: NormalizedCropRect? = null,
         exportAction: ExportAction = ExportAction.VIDEO_MP4,
         onModeResolved: (ExportMode) -> Unit = {},
         onProgress: (progress: Float, currentSegment: Int, totalSegments: Int) -> Unit
@@ -80,7 +82,9 @@ object MediaStoreExporter {
         }
 
         // 执行任务前轻量扫描任务快照中所有源视频，自动决定双引擎路由（无损直拷 vs 兼容硬件转码合并）
-        val (resolvedMode, sourceInfos) = VideoMetadataReader.scanSourcesForExport(context, normalized)
+        val effectiveCrop = cropRect?.sanitized()?.takeUnless { it.isFullFrame }
+        val (scannedMode, sourceInfos) = VideoMetadataReader.scanSourcesForExport(context, normalized)
+        val resolvedMode = if (effectiveCrop != null) ExportMode.COMPATIBLE_TRANSCODE else scannedMode
         onModeResolved(resolvedMode)
 
         val hdrToSdr = AppPreferences.isHdrToSdrEnabled(context)
@@ -105,6 +109,7 @@ object MediaStoreExporter {
                 coverKeyframeUs = coverKeyframeUs,
                 muteAudio = muteAudio,
                 extraRotationDegrees = extraRotationDegrees,
+                cropRect = effectiveCrop,
                 hdrToSdr = hdrToSdr,
                 outputFileName = outputFileName,
                 targetRelativePath = targetRelativePath,
@@ -124,6 +129,7 @@ object MediaStoreExporter {
                 coverKeyframeUs = coverKeyframeUs,
                 muteAudio = muteAudio,
                 extraRotationDegrees = extraRotationDegrees,
+                cropRect = effectiveCrop,
                 hdrToSdr = hdrToSdr,
                 outputFileName = outputFileName,
                 targetRelativePath = targetRelativePath,
@@ -347,6 +353,7 @@ object MediaStoreExporter {
         coverKeyframeUs: Long?,
         muteAudio: Boolean,
         extraRotationDegrees: Int,
+        cropRect: NormalizedCropRect?,
         hdrToSdr: Boolean,
         outputFileName: String,
         targetRelativePath: String,
@@ -415,7 +422,8 @@ object MediaStoreExporter {
                     sourceInfos = sourceInfos,
                     muteAudio = muteAudio,
                     extraRotationDegrees = extraRotationDegrees,
-                    hdrToSdr = hdrToSdr
+                    hdrToSdr = hdrToSdr,
+                    cropRect = cropRect
                 ) { transcodeProgress, currentSeg, totalSeg ->
                     onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                 }
@@ -482,7 +490,8 @@ object MediaStoreExporter {
                         sourceInfos = sourceInfos,
                         muteAudio = muteAudio,
                         extraRotationDegrees = extraRotationDegrees,
-                        hdrToSdr = hdrToSdr
+                        hdrToSdr = hdrToSdr,
+                        cropRect = cropRect
                     ) { transcodeProgress, currentSeg, totalSeg ->
                         onProgress((transcodeProgress * 0.90f).coerceIn(0f, 0.90f), currentSeg, totalSeg)
                     }
@@ -599,6 +608,7 @@ object MediaStoreExporter {
         coverKeyframeUs: Long?,
         muteAudio: Boolean,
         extraRotationDegrees: Int,
+        cropRect: NormalizedCropRect?,
         hdrToSdr: Boolean,
         outputFileName: String,
         targetRelativePath: String,
@@ -634,6 +644,7 @@ object MediaStoreExporter {
                     muteAudio = muteAudio,
                     extraRotationDegrees = extraRotationDegrees,
                     hdrToSdr = hdrToSdr,
+                    cropRect = cropRect,
                     onProgress = onProgress
                 )
             } else {
@@ -663,6 +674,7 @@ object MediaStoreExporter {
                         muteAudio = muteAudio,
                         extraRotationDegrees = extraRotationDegrees,
                         hdrToSdr = hdrToSdr,
+                        cropRect = cropRect,
                         onProgress = onProgress
                     )
                 }

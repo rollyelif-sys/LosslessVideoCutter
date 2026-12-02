@@ -2,6 +2,7 @@ package com.lossless.videocutter.engine
 
 import android.content.Context
 import android.net.Uri
+import com.lossless.videocutter.model.NormalizedCropRect
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.util.CrashLogger
@@ -22,7 +23,8 @@ data class ValidatedEditorDraft(
     val coverKeyframeUs: Long?,
     val editedPositionMs: Long,
     val savedAtMs: Long,
-    val droppedMissingCount: Int
+    val droppedMissingCount: Int,
+    val cropRect: NormalizedCropRect? = null
 )
 
 /**
@@ -41,7 +43,8 @@ object EditorDraftStore {
         segments: List<VideoSegment>,
         coverSourceUri: Uri?,
         coverKeyframeUs: Long?,
-        editedPositionMs: Long
+        editedPositionMs: Long,
+        cropRect: NormalizedCropRect? = null
     ) = withContext(Dispatchers.IO) {
         if (segments.isEmpty()) {
             clearDraftSync(context)
@@ -55,6 +58,17 @@ object EditorDraftStore {
             if (coverSourceUri != null && coverKeyframeUs != null) {
                 put("coverSourceUri", coverSourceUri.toString())
                 put("coverKeyframeUs", coverKeyframeUs)
+            }
+            if (cropRect != null && !cropRect.isFullFrame) {
+                put(
+                    "cropRect",
+                    JSONObject().apply {
+                        put("left", cropRect.left.toDouble())
+                        put("top", cropRect.top.toDouble())
+                        put("right", cropRect.right.toDouble())
+                        put("bottom", cropRect.bottom.toDouble())
+                    }
+                )
             }
             val segArray = JSONArray()
             segments.forEach { seg ->
@@ -207,6 +221,18 @@ object EditorDraftStore {
             val parsedCoverUri = rawCoverUriStr?.let { runCatching { Uri.parse(it) }.getOrNull() }?.takeIf { it in activeUris }
             val validCoverUs = if (parsedCoverUri != null && rawCoverKeyframeUs >= 0L) rawCoverKeyframeUs else null
 
+            val savedCropRect = root.optJSONObject("cropRect")?.let { cObj ->
+                val l = cObj.optDouble("left", 0.0).toFloat()
+                val t = cObj.optDouble("top", 0.0).toFloat()
+                val r = cObj.optDouble("right", 1.0).toFloat()
+                val b = cObj.optDouble("bottom", 1.0).toFloat()
+                if (l.isFinite() && t.isFinite() && r.isFinite() && b.isFinite() && r > l + 0.05f && b > t + 0.05f) {
+                    NormalizedCropRect(l, t, r, b).sanitized().takeUnless { it.isFullFrame }
+                } else {
+                    null
+                }
+            }
+
             val totalDurMs = validSegments.sumOf { it.durationMs }.coerceAtLeast(0L)
             ValidatedEditorDraft(
                 sources = validatedSourceMap.values.filter { it.uri in activeUris },
@@ -215,7 +241,8 @@ object EditorDraftStore {
                 coverKeyframeUs = validCoverUs,
                 editedPositionMs = savedEditedPosMs.coerceIn(0L, totalDurMs),
                 savedAtMs = savedAtMs,
-                droppedMissingCount = droppedCount
+                droppedMissingCount = droppedCount,
+                cropRect = savedCropRect
             )
         } catch (ce: CancellationException) {
             throw ce

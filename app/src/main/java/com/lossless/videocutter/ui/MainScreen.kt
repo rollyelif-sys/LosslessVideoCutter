@@ -103,7 +103,9 @@ import com.lossless.videocutter.ui.components.EditorToolBar
 import com.lossless.videocutter.ui.components.EnqueuedQuickSwitchBanner
 import com.lossless.videocutter.ui.components.ExportAlbumPickerBottomSheet
 import com.lossless.videocutter.ui.components.ExportQueueBottomSheet
+import com.lossless.videocutter.ui.components.CropEditorControlBar
 import com.lossless.videocutter.ui.components.FilmstripTimeline
+import com.lossless.videocutter.ui.components.VideoCropOverlay
 import com.lossless.videocutter.ui.components.LegacyDeleteSourceConfirmDialog
 import com.lossless.videocutter.ui.components.LocalVideoPickerDialog
 import com.lossless.videocutter.ui.components.SettingsBottomSheet
@@ -875,41 +877,104 @@ fun MainScreen(
                                 }
                         )
 
-                        if (uiState.extraRotationDegrees != 0) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = Color.Black.copy(alpha = 0.65f),
+                        if (uiState.isCropMode || uiState.hasActiveCrop) {
+                            val (srcW, srcH) = uiState.rotatedSourceResolution
+                            VideoCropOverlay(
+                                cropRect = uiState.cropRect,
+                                sourceWidth = srcW,
+                                sourceHeight = srcH,
+                                interactive = uiState.isCropMode,
+                                onCropRectChange = viewModel::updateCropRect,
+                                modifier = Modifier.matchParentSize()
+                            )
+                        }
+
+                        // 预览区顶部状态胶囊：无损旋转 + 已裁剪（点击重新调整 / 右侧 × 一键取消）
+                        if (uiState.extraRotationDegrees != 0 || (uiState.hasActiveCrop && !uiState.isCropMode)) {
+                            Row(
                                 modifier = Modifier
                                     .align(Alignment.TopStart)
-                                    .padding(8.dp)
+                                    .padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "↻ 无损旋转 +${uiState.extraRotationDegrees}°",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFF38BDF8),
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                )
+                                if (uiState.extraRotationDegrees != 0) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color.Black.copy(alpha = 0.65f)
+                                    ) {
+                                        Text(
+                                            text = "↻ +${uiState.extraRotationDegrees}°",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color(0xFF38BDF8),
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
+                                if (uiState.hasActiveCrop && !uiState.isCropMode) {
+                                    val outRes = uiState.croppedOutputResolution
+                                    val cropTag = if (outRes != null) {
+                                        "✂ 已裁剪 ${outRes.first}×${outRes.second}"
+                                    } else {
+                                        "✂ 已裁剪"
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = Color(0xCC451A03)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                        ) {
+                                            Text(
+                                                text = cropTag,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color(0xFFF59E0B),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .clickable {
+                                                        runWithPlayer { it.pause() }
+                                                        viewModel.enterCropMode()
+                                                    }
+                                                    .padding(horizontal = 2.dp)
+                                            )
+                                            Text(
+                                                text = " ✕",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Bold,
+                                                color = Color.White.copy(alpha = 0.85f),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(4.dp))
+                                                    .clickable { viewModel.resetCrop() }
+                                                    .padding(horizontal = 3.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
 
-                        // 右下角半透明全屏预览按钮
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = Color.Black.copy(alpha = 0.55f),
-                            modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 8.dp, bottom = 10.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { showFullscreenPreview = true }
-                        ) {
-                            Text(
-                                text = "⛶ 全屏",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
+                        // 右下角半透明全屏预览按钮（裁剪模式下隐藏避免遮挡右下角手柄）
+                        if (!uiState.isCropMode) {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color.Black.copy(alpha = 0.55f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 8.dp, bottom = 10.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { showFullscreenPreview = true }
+                            ) {
+                                Text(
+                                    text = "⛶ 全屏",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
                         }
 
                         // 紧贴预览区底边的 3dp 极细播放进度指示条
@@ -924,6 +989,24 @@ fun MainScreen(
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
                                 .height(3.dp)
+                        )
+                    }
+
+                    // 裁剪模式专属控制栏（实时分辨率 + 9:16/3:4/1:1/自由 + 自动去黑边 + 重置 + 完成）
+                    if (uiState.isCropMode) {
+                        val (srcW, srcH) = uiState.rotatedSourceResolution
+                        CropEditorControlBar(
+                            sourceWidth = srcW,
+                            sourceHeight = srcH,
+                            cropRect = uiState.cropRect,
+                            isAutoDetecting = uiState.isAutoDetectingCrop,
+                            onApplyPreset = viewModel::applyCropPreset,
+                            onAutoDetectBlackBars = {
+                                val curMs = if (isScrubbing) scrubbingPositionMs else viewModel.uiState.value.editedPositionMs
+                                viewModel.autoDetectCropBlackBars(curMs)
+                            },
+                            onReset = { viewModel.resetCrop(exitAfter = false) },
+                            onDone = viewModel::exitCropMode
                         )
                     }
 
@@ -1376,6 +1459,36 @@ fun MainScreen(
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.onSurface
                 )
+
+                Button(
+                    onClick = {
+                        showToolsSheet = false
+                        runWithPlayer { it.pause() }
+                        viewModel.enterCropMode()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (uiState.hasActiveCrop) Color(0xFFB45309) else Color(0xFF7C3AED),
+                        contentColor = Color.White
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    val cropBtnText = if (uiState.hasActiveCrop) {
+                        val outRes = uiState.croppedOutputResolution
+                        if (outRes != null) {
+                            "✂ 画面裁剪（已裁至 ${outRes.first}×${outRes.second} · 点击调整）"
+                        } else {
+                            "✂ 画面裁剪（已启用 · 点击调整）"
+                        }
+                    } else {
+                        "✂ 画面裁剪（去黑边 / 横屏裁 9:16 竖屏）"
+                    }
+                    Text(
+                        text = cropBtnText,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
 
                 val staticTrimReady = uiState.isSmartAnalysisReady
                 val detectedCutCount = uiState.detectedInternalSceneCutCount

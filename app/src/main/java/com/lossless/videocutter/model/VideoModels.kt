@@ -226,6 +226,7 @@ data class ExportTask(
     val coverKeyframeUs: Long?,
     val muteAudio: Boolean = false,
     val extraRotationDegrees: Int = 0,
+    val cropRect: NormalizedCropRect? = null,
     val exportAction: ExportAction = ExportAction.VIDEO_MP4,
     val estimatedDurationMs: Long,
     val estimatedSizeBytes: Long,
@@ -263,3 +264,79 @@ data class StoragePrecheckResult(
     val availableBytes: Long,
     val estimatedOutputBytes: Long
 )
+
+/**
+ * 快捷画面裁剪比例预设。
+ */
+enum class CropAspectPreset(val label: String, val ratio: Float?) {
+    PORTRAIT_9_16("9:16", 9f / 16f),
+    PORTRAIT_3_4("3:4", 3f / 4f),
+    SQUARE_1_1("1:1", 1f),
+    FREE("自由", null)
+}
+
+/**
+ * 归一化画面空间裁剪坐标（范围 0f..1f，左上角为 (0,0)，右下角为 (1,1)）。
+ */
+data class NormalizedCropRect(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f
+) {
+    val widthFraction: Float get() = (right - left).coerceIn(0f, 1f)
+    val heightFraction: Float get() = (bottom - top).coerceIn(0f, 1f)
+
+    val isFullFrame: Boolean
+        get() = left <= 0.004f && top <= 0.004f && right >= 0.996f && bottom >= 0.996f
+
+    fun sanitized(minFraction: Float = 0.08f): NormalizedCropRect {
+        val l = left.coerceIn(0f, 1f - minFraction)
+        val t = top.coerceIn(0f, 1f - minFraction)
+        val r = right.coerceIn(l + minFraction, 1f)
+        val b = bottom.coerceIn(t + minFraction, 1f)
+        return NormalizedCropRect(left = l, top = t, right = r, bottom = b)
+    }
+
+    /**
+     * 计算裁剪后的目标输出分辨率（强制向下偶数对齐且最小不低于 64px，防止 Android 硬件编码器崩溃）。
+     */
+    fun computeEvenOutputSize(sourceWidth: Int, sourceHeight: Int): Pair<Int, Int> {
+        val safeW = sourceWidth.coerceAtLeast(64)
+        val safeH = sourceHeight.coerceAtLeast(64)
+        val rawW = kotlin.math.round(safeW * widthFraction).toInt()
+        val rawH = kotlin.math.round(safeH * heightFraction).toInt()
+        val evenW = (rawW and 1.inv()).coerceIn(64, (safeW and 1.inv()).coerceAtLeast(64))
+        val evenH = (rawH and 1.inv()).coerceIn(64, (safeH and 1.inv()).coerceAtLeast(64))
+        return evenW to evenH
+    }
+
+    companion object {
+        val FULL = NormalizedCropRect(0f, 0f, 1f, 1f)
+
+        /**
+         * 按目标宽高比在给定源画面尺寸内居中生成最大裁剪框（如横屏 16:9 内居中锁定 9:16 竖屏区）。
+         */
+        fun centeredForAspect(
+            sourceWidth: Int,
+            sourceHeight: Int,
+            targetAspect: Float
+        ): NormalizedCropRect {
+            val safeW = sourceWidth.coerceAtLeast(1).toFloat()
+            val safeH = sourceHeight.coerceAtLeast(1).toFloat()
+            val srcAspect = safeW / safeH
+            val safeTarget = targetAspect.coerceIn(0.1f, 10f)
+            return if (srcAspect > safeTarget) {
+                // 源画面更宽：左右裁边，高度占满 100%
+                val fracW = (safeTarget / srcAspect).coerceIn(0.08f, 1f)
+                val padX = (1f - fracW) * 0.5f
+                NormalizedCropRect(left = padX, top = 0f, right = 1f - padX, bottom = 1f)
+            } else {
+                // 源画面更高：上下裁边，宽度占满 100%
+                val fracH = (srcAspect / safeTarget).coerceIn(0.08f, 1f)
+                val padY = (1f - fracH) * 0.5f
+                NormalizedCropRect(left = 0f, top = padY, right = 1f, bottom = 1f - padY)
+            }.sanitized()
+        }
+    }
+}

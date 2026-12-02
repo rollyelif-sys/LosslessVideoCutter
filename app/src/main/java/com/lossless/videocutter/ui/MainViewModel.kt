@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.lossless.videocutter.engine.AutoCropDetector
 import com.lossless.videocutter.engine.DeviceHealthMonitor
 import com.lossless.videocutter.engine.EditorDraftStore
 import com.lossless.videocutter.engine.ExportQueueManager
@@ -22,10 +23,12 @@ import com.lossless.videocutter.engine.ValidatedEditorDraft
 import com.lossless.videocutter.engine.VideoMetadataReader
 import com.lossless.videocutter.engine.VideoThumbnailExtractor
 import com.lossless.videocutter.engine.WritableVideoAlbum
+import com.lossless.videocutter.model.CropAspectPreset
 import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
+import com.lossless.videocutter.model.NormalizedCropRect
 import com.lossless.videocutter.model.QueueThermalState
 import com.lossless.videocutter.model.SmartKeyframeLevel
 import com.lossless.videocutter.model.SpecAnalysisResult
@@ -75,6 +78,9 @@ data class MainUiState(
     val isPlaying: Boolean = false,
     val isMuted: Boolean = false,
     val extraRotationDegrees: Int = 0,
+    val cropRect: NormalizedCropRect? = null,
+    val isCropMode: Boolean = false,
+    val isAutoDetectingCrop: Boolean = false,
     val isCapturingSnapshot: Boolean = false,
     val dpPerSecond: Float = 24f,
     val thumbnailsByUri: Map<Uri, List<Pair<Long, ImageBitmap>>> = emptyMap(),
@@ -139,8 +145,31 @@ data class MainUiState(
     val deletedDurationMs: Long
         get() = (totalOriginalDurationMs - editedDurationMs).coerceAtLeast(0L)
 
+    val hasActiveCrop: Boolean
+        get() = cropRect != null && !cropRect.isFullFrame
+
+    val rotatedSourceResolution: Pair<Int, Int>
+        get() {
+            val info = primaryVideoInfo ?: return 1920 to 1080
+            val baseW = info.effectiveWidth.coerceAtLeast(64)
+            val baseH = info.effectiveHeight.coerceAtLeast(64)
+            val swap = extraRotationDegrees == 90 || extraRotationDegrees == 270
+            return if (swap) baseH to baseW else baseW to baseH
+        }
+
+    val croppedOutputResolution: Pair<Int, Int>?
+        get() {
+            val rect = cropRect?.takeUnless { it.isFullFrame } ?: return null
+            val (srcW, srcH) = rotatedSourceResolution
+            return rect.computeEvenOutputSize(srcW, srcH)
+        }
+
     val exportMode: ExportMode
-        get() = VideoMetadataReader.evaluateExportMode(videoSources, segments)
+        get() = if (hasActiveCrop) {
+            ExportMode.COMPATIBLE_TRANSCODE
+        } else {
+            VideoMetadataReader.evaluateExportMode(videoSources, segments)
+        }
 
     val specAnalysis: SpecAnalysisResult
         get() = VideoMetadataReader.analyzeSpecGroups(videoSources, segments)
@@ -673,6 +702,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 selectedSegmentId = null,
                 editedPositionMs = 0L,
                 isPlaying = false,
+                extraRotationDegrees = 0,
+                cropRect = null,
+                isCropMode = false,
                 dpPerSecond = 24f,
                 thumbnailsByUri = emptyMap(),
                 keyframesByUri = emptyMap(),
@@ -1330,6 +1362,115 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun enterCropMode() {
+        _uiState.update { state ->
+            if (state.primaryVideoInfo == null) return@update state
+            state.copy(isCropMode = true, isPlaying = false)
+        }
+    }
+
+    fun exitCropMode() {
+        _uiState.update { it.copy(isCropMode = false) }
+    }
+
+    fun updateCropRect(rect: NormalizedCropRect?) {
+        val cleaned = rect?.sanitized()?.takeUnless { it.isFullFrame }
+        _uiState.update { it.copy(cropRect = cleaned) }
+        scheduleDraftSave()
+    }
+
+    fun applyCropPreset(preset: CropAspectPreset) {
+        val state = _uiState.value
+        val (srcW, srcH) = state.rotatedSourceResolution
+        val nextRect = if (preset.ratio != null) {
+            NormalizedCropRect.centeredForAspect(srcW, srcH, preset.ratio)
+                .takeUnless { it.isFullFrame }
+        } else {
+            state.cropRect
+        }
+        val outRes = nextRect?.computeEvenOutputSize(srcW, srcH)
+        _uiState.update {
+            it.copy(
+                cropRect = nextRect,
+                toastMessage = if (outRes != null) {
+                    "已锁定 ${preset.label}（${srcW}×${srcH} → ${outRes.first}×${outRes.second}）"
+                } else {
+                    "已切换至${preset.label}裁剪"
+                }
+            )
+        }
+        scheduleDraftSave()
+    }
+
+    fun resetCrop(exitAfter: Boolean = false) {
+        _uiState.update {
+            it.copy(
+                cropRect = null,
+                isCropMode = if (exitAfter) false else it.isCropMode,
+                toastMessage = "已重置画面裁剪（恢复无损直拷模式）"
+            )
+        }
+        scheduleDraftSave()
+    }
+
+    fun autoDetectCropBlackBars(currentEditedMs: Long) {
+        val state = _uiState.value
+        if (state.isAutoDetectingCrop) return
+        val mapping = state.mapEditedToSource(currentEditedMs) ?: return
+        val seg = mapping.segment
+        val segStartUs = seg.resolvedStartUs
+        val segEndUs = seg.resolvedEndUs
+        val segDurUs = (segEndUs - segStartUs).coerceAtLeast(1L)
+        val curUs = (mapping.sourcePosMs * 1000L).coerceIn(segStartUs, segEndUs)
+        val sampleTimes = listOf(
+            curUs,
+            segStartUs + (segDurUs * 25L) / 100L,
+            segStartUs + (segDurUs * 75L) / 100L
+        )
+        val extraRot = state.extraRotationDegrees
+        val (srcW, srcH) = state.rotatedSourceResolution
+
+        _uiState.update { it.copy(isAutoDetectingCrop = true) }
+        viewModelScope.launch(vmExceptionHandler) {
+            try {
+                val detected = AutoCropDetector.detectContentRect(
+                    context = getApplication(),
+                    sourceUri = seg.sourceUri,
+                    sampleTimesUs = sampleTimes,
+                    extraRotationDegrees = extraRot
+                )
+                if (detected != null && !detected.isFullFrame) {
+                    val (outW, outH) = detected.computeEvenOutputSize(srcW, srcH)
+                    _uiState.update {
+                        it.copy(
+                            cropRect = detected,
+                            isAutoDetectingCrop = false,
+                            toastMessage = "已自动去黑边（${srcW}×${srcH} → ${outW}×${outH}）"
+                        )
+                    }
+                    scheduleDraftSave()
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isAutoDetectingCrop = false,
+                            toastMessage = "未检测到明显纯黑边框，请手动拖拽或选 9:16 预设"
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                CrashLogger.recordNonFatal("AutoCrop", t)
+                _uiState.update {
+                    it.copy(
+                        isAutoDetectingCrop = false,
+                        toastMessage = "自动去黑边分析失败，请手动调整裁剪框"
+                    )
+                }
+            }
+        }
+    }
+
     fun captureOriginalFrameSnapshot(currentEditedMs: Long) {
         val state = _uiState.value
         if (state.isCapturingSnapshot) return
@@ -1436,6 +1577,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 exportMode = ExportMode.LOSSLESS_DIRECT,
                 muteAudio = state.isMuted,
                 extraRotationDegrees = state.extraRotationDegrees,
+                cropRect = state.cropRect,
                 exportAction = ExportAction.VIDEO_MP4,
                 customFileSuffix = "_第${idx + 1}段",
                 customTitlePrefix = "独立导出 #${idx + 1}"
@@ -1822,7 +1964,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             segments = state.segments,
             coverSourceUri = state.coverSourceUri,
             coverKeyframeUs = state.coverKeyframeUs,
-            editedPositionMs = state.editedPositionMs
+            editedPositionMs = state.editedPositionMs,
+            cropRect = state.cropRect
         )
     }
 
@@ -1854,6 +1997,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 videoSources = draft.sources,
+                cropRect = draft.cropRect,
+                isCropMode = false,
                 isLoadingVideo = false,
                 segments = draft.segments,
                 selectedSegmentId = draft.segments.firstOrNull()?.id,
@@ -1998,6 +2143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 exportMode = groupMode,
                 muteAudio = state.isMuted,
                 extraRotationDegrees = state.extraRotationDegrees,
+                cropRect = state.cropRect,
                 customFileSuffix = group.specKey.fileNameSuffix,
                 customTitlePrefix = "无损拆分(${group.specKey.resolutionTag} ${group.specKey.codecShortName})"
             )
@@ -2052,11 +2198,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             coverKeyframeUs = state.coverKeyframeUs,
             exportMode = state.exportMode,
             muteAudio = state.isMuted,
-            extraRotationDegrees = state.extraRotationDegrees
+            extraRotationDegrees = state.extraRotationDegrees,
+            cropRect = state.cropRect
         )
 
         bannerAutoHideJob?.cancel()
-        _uiState.update { it.copy(showQuickSwitchBanner = true) }
+        val cropToast = if (state.hasActiveCrop) {
+            val outRes = state.croppedOutputResolution
+            if (outRes != null) {
+                "含画面裁剪（${outRes.first}×${outRes.second}），已自动使用硬件高质量重编码导出"
+            } else {
+                "含画面裁剪，已自动使用硬件高质量重编码导出"
+            }
+        } else {
+            null
+        }
+        _uiState.update {
+            it.copy(
+                showQuickSwitchBanner = true,
+                toastMessage = cropToast ?: it.toastMessage
+            )
+        }
         bannerAutoHideJob = viewModelScope.launch {
             delay(5_000L)
             _uiState.update { it.copy(showQuickSwitchBanner = false) }
@@ -2113,6 +2275,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     editedPositionMs = 0L,
                     isPlaying = false,
                     extraRotationDegrees = 0,
+                    cropRect = null,
+                    isCropMode = false,
                     thumbnailsByUri = emptyMap(),
                     keyframesByUri = emptyMap(),
                     smartKeyframesByUri = emptyMap(),

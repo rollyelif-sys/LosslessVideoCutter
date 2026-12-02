@@ -6,6 +6,7 @@ import com.lossless.videocutter.model.ExportAction
 import com.lossless.videocutter.model.ExportMode
 import com.lossless.videocutter.model.ExportTask
 import com.lossless.videocutter.model.ExportTaskStatus
+import com.lossless.videocutter.model.NormalizedCropRect
 import com.lossless.videocutter.model.QueueThermalState
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
@@ -75,6 +76,7 @@ object ExportQueueManager {
         exportMode: ExportMode = ExportMode.LOSSLESS_DIRECT,
         muteAudio: Boolean = false,
         extraRotationDegrees: Int = 0,
+        cropRect: NormalizedCropRect? = null,
         exportAction: ExportAction = ExportAction.VIDEO_MP4,
         customFileSuffix: String? = null,
         customTitlePrefix: String? = null
@@ -115,6 +117,7 @@ object ExportQueueManager {
             coverKeyframeUs = coverKeyframeUs,
             muteAudio = muteAudio,
             extraRotationDegrees = extraRotationDegrees,
+            cropRect = cropRect?.sanitized()?.takeUnless { it.isFullFrame },
             exportAction = exportAction,
             estimatedDurationMs = estimatedDurationMs,
             estimatedSizeBytes = estimatedSizeBytes,
@@ -334,6 +337,7 @@ object ExportQueueManager {
                             coverKeyframeUs = candidate.coverKeyframeUs,
                             muteAudio = candidate.muteAudio,
                             extraRotationDegrees = candidate.extraRotationDegrees,
+                            cropRect = candidate.cropRect,
                             exportAction = candidate.exportAction,
                             onModeResolved = { resolvedMode ->
                                 updateTaskById(candidate.taskId) { item ->
