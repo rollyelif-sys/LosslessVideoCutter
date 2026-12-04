@@ -108,6 +108,7 @@ import com.lossless.videocutter.ui.components.FilmstripTimeline
 import com.lossless.videocutter.ui.components.VideoCropOverlay
 import com.lossless.videocutter.ui.components.LegacyDeleteSourceConfirmDialog
 import com.lossless.videocutter.ui.components.LocalVideoPickerDialog
+import com.lossless.videocutter.ui.components.SessionLogDialog
 import com.lossless.videocutter.ui.components.SettingsBottomSheet
 import com.lossless.videocutter.ui.components.SpecOutlierBottomSheet
 import com.lossless.videocutter.ui.components.StorageInsufficientDialog
@@ -195,6 +196,7 @@ fun MainScreen(
     var showReorderSheet by remember { mutableStateOf(false) }
     var showVideoInfoDialog by remember { mutableStateOf(false) }
     var showFullscreenPreview by remember { mutableStateOf(false) }
+    var showSessionLogDialog by remember { mutableStateOf(false) }
     var pickerOpenSession by remember { mutableIntStateOf(0) }
     var showExitConfirmDialog by remember { mutableStateOf(false) }
     var isAppendPickerMode by remember { mutableStateOf(false) }
@@ -1292,6 +1294,7 @@ fun MainScreen(
             onCleanAllCompletedSources = { completedTasks ->
                 triggerBatchCleanSourceVideos(completedTasks, false)
             },
+            onViewSessionLogs = { showSessionLogDialog = true },
             onDismiss = viewModel::closeExportQueueSheet
         )
     }
@@ -1313,8 +1316,15 @@ fun MainScreen(
             onToggleAutoCleanOnExit = viewModel::setAutoCleanOnExit,
             onToggleAutoCleanSourceAfterExport = viewModel::setAutoCleanSourceAfterExport,
             onToggleHdrToSdr = viewModel::setHdrToSdrEnabled,
+            onViewSessionLogs = { showSessionLogDialog = true },
             onViewLastCrashLog = viewModel::openLastCrashLogFromSettings,
             onDismiss = viewModel::closeSettingsSheet
+        )
+    }
+
+    if (showSessionLogDialog) {
+        SessionLogDialog(
+            onDismiss = { showSessionLogDialog = false }
         )
     }
 

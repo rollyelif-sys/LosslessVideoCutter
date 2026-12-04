@@ -20,6 +20,7 @@ import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.util.AppPreferences
 import com.lossless.videocutter.util.CrashLogger
+import com.lossless.videocutter.util.SessionLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -95,6 +96,11 @@ object MediaStoreExporter {
             customFileSuffix = customFileSuffix
         )
         val targetRelativePath = AppPreferences.getExportAlbumRelativePath(context)
+        SessionLogger.log(
+            "Export",
+            "路由决议 taskId=$taskId scanned=$scannedMode resolved=$resolvedMode crop=${effectiveCrop != null} " +
+                "hdrToSdr=$hdrToSdr dest=$targetRelativePath$outputFileName"
+        )
 
         return@withContext if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             exportWithMediaStoreApi29Plus(

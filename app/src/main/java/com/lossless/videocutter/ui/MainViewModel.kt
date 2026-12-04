@@ -39,6 +39,7 @@ import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.util.AppPreferences
 import com.lossless.videocutter.util.CrashLogger
 import com.lossless.videocutter.util.FormatUtils
+import com.lossless.videocutter.util.SessionLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
@@ -532,6 +533,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 val mode = VideoMetadataReader.evaluateExportMode(acceptedSources, newSegments)
+                SessionLogger.startNewSession("导入新视频(${acceptedSources.size}个)")
+                acceptedSources.forEachIndexed { idx, src ->
+                    SessionLogger.log(
+                        "Import",
+                        "源#${idx + 1} name=${src.displayName} res=${src.width}x${src.height}(eff=${src.effectiveWidth}x${src.effectiveHeight},rot=${src.rotationDegrees}) " +
+                            "dur=${src.durationMs}ms v=${src.videoMime} a=${src.audioMime} br=${src.averageBitrateBps / 1000}kbps size=${src.fileSizeBytes}B"
+                    )
+                }
+                SessionLogger.log("Import", "初始导出模式=$mode, 初始片段数=${newSegments.size}, 总时长=${totalDurMs}ms")
                 val importToast = buildString {
                     if (newSegments.size > 1) {
                         append("已导入 ${newSegments.size} 段视频")
@@ -765,6 +775,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 val keyframes = indexData.syncUs
                 if (currentProjectSessionId != sessionSnapshot || keyframes.isEmpty()) return@launch
+                SessionLogger.log(
+                    "Keyframe",
+                    "包头扫描完成 name=${info.displayName} allSync=${keyframes.size} sizesValid=${indexData.sampleSizes.count { it > 0L }}"
+                )
                 _uiState.update { state ->
                     if (state.videoSources.any { it.uri == uri }) {
                         state.copy(keyframesByUri = state.keyframesByUri + (uri to keyframes))
@@ -801,6 +815,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 )
                 if (currentProjectSessionId != sessionSnapshot) return@launch
+                SessionLogger.log(
+                    "SceneAnalyze",
+                    "场景分析完成 name=${info.displayName} all=${smartResult.allSyncUs.size} " +
+                        "scenes=${smartResult.balancedSyncUs.size} majorCuts=${smartResult.compactSyncUs.size} " +
+                        "waveformBins=${smartResult.audioWaveform.size}"
+                )
                 _uiState.update { state ->
                     if (state.videoSources.any { it.uri == uri }) {
                         state.copy(
@@ -978,6 +998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         scheduleDraftSave()
         CrashLogger.recordBreadcrumb("按场景自动分段 cuts=$totalCutsApplied segments=${newSegments.size}")
+        SessionLogger.log("Edit", "按场景自动分段 level=$effectiveLevel cuts=$totalCutsApplied -> segments=${newSegments.size}")
         return 0L
     }
 
@@ -1177,6 +1198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         scheduleDraftSave()
         CrashLogger.recordBreadcrumb("一键剔除静止废段 removed=$removedStaticCount saved=${savedText}")
+        SessionLogger.log("Edit", "一键剔除静止废段 level=$effectiveLevel removed=$removedStaticCount saved=$savedText -> segments=${newSegments.size}")
         return 0L
     }
 
@@ -1400,6 +1422,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         scheduleDraftSave()
+        SessionLogger.log("Crop", "应用预设 preset=${preset.label} rect=$nextRect out=$outRes")
     }
 
     fun resetCrop(exitAfter: Boolean = false) {
@@ -1411,6 +1434,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         scheduleDraftSave()
+        SessionLogger.log("Crop", "重置画面裁剪")
     }
 
     fun autoDetectCropBlackBars(currentEditedMs: Long) {
@@ -1449,7 +1473,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                     scheduleDraftSave()
+                    SessionLogger.log("Crop", "自动去黑边命中 rect=$detected out=${outW}x${outH}")
                 } else {
+                    SessionLogger.log("Crop", "自动去黑边未检测到明显边框")
                     _uiState.update {
                         it.copy(
                             isAutoDetectingCrop = false,
@@ -1785,6 +1811,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         scheduleDraftSave()
+        SessionLogger.log(
+            "Edit",
+            "分割片段 rawUs=$rawSplitUs splitUs=$splitUs snapped=$useSnapped -> segments=${newSegments.size}"
+        )
         return if (useSnapped) alignedEditedMs else null
     }
 

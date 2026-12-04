@@ -68,10 +68,11 @@ object CrashLogger {
     }
 
     /**
-     * 记录已捕获的非致命高危异常到面包屑（便于后续排查）。
+     * 记录已捕获的非致命高危异常到面包屑与当前会话日志（便于后续排查）。
      */
     fun recordNonFatal(tag: String, throwable: Throwable) {
         recordBreadcrumb("WARN($tag): ${throwable.javaClass.simpleName}: ${throwable.message?.take(80) ?: ""}")
+        SessionLogger.logError("NonFatal/$tag", throwable.message ?: throwable.javaClass.simpleName, throwable)
     }
 
     fun hasUnreadCrashLog(context: Context): Boolean {

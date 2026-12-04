@@ -195,6 +195,7 @@ fun ExportQueueBottomSheet(
     onPlayOutput: (ExportResult) -> Unit,
     onCleanSourceVideos: (ExportTask) -> Unit,
     onCleanAllCompletedSources: (List<ExportTask>) -> Unit,
+    onViewSessionLogs: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -252,13 +253,22 @@ fun ExportQueueBottomSheet(
                     )
                 }
 
-                if (finishedTasks.isNotEmpty()) {
-                    TextButton(onClick = onClearFinishedTasks) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onViewSessionLogs) {
                         Text(
-                            text = "清空已完成",
+                            text = "📋 日志",
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold
                         )
+                    }
+                    if (finishedTasks.isNotEmpty()) {
+                        TextButton(onClick = onClearFinishedTasks) {
+                            Text(
+                                text = "清空已完成",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }

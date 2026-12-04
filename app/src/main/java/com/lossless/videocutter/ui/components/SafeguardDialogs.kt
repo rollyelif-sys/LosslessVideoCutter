@@ -407,6 +407,7 @@ fun SettingsBottomSheet(
     onToggleAutoCleanOnExit: (Boolean) -> Unit,
     onToggleAutoCleanSourceAfterExport: (Boolean) -> Unit,
     onToggleHdrToSdr: (Boolean) -> Unit,
+    onViewSessionLogs: () -> Unit = {},
     onViewLastCrashLog: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -634,6 +635,19 @@ fun SettingsBottomSheet(
             }
 
             // 3. 诊断与崩溃日志排查入口
+            FilledTonalButton(
+                onClick = onViewSessionLogs,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(vertical = 10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "📋 查看剪辑与导出诊断日志（可转发排错）",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
             OutlinedButton(
                 onClick = onViewLastCrashLog,
                 shape = RoundedCornerShape(10.dp),

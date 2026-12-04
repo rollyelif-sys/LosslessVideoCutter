@@ -11,6 +11,7 @@ import com.lossless.videocutter.model.QueueThermalState
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
 import com.lossless.videocutter.service.ExportForegroundService
+import com.lossless.videocutter.util.SessionLogger
 import com.lossless.videocutter.util.CrashLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -132,6 +133,15 @@ object ExportQueueManager {
             _tasks.update { it + newTask }
             ensureConsumerRunningLocked(appContext)
         }
+
+        val segSummary = snapshotSegments.mapIndexed { idx, s ->
+            "#${idx + 1}[${s.resolvedStartUs / 1000}ms..${s.resolvedEndUs / 1000}ms,dur=${s.durationMs}ms,exact=${s.exactStartUs != null}/${s.exactEndUs != null}]"
+        }.joinToString(" ")
+        SessionLogger.log(
+            "ExportQueue",
+            "任务入队 id=$taskId mode=$exportMode action=$exportAction title=${newTask.title} " +
+                "rot=$extraRotationDegrees mute=$muteAudio crop=${newTask.cropRect} segs(${snapshotSegments.size})=$segSummary"
+        )
 
         runCatching {
             ExportForegroundService.startOrSync(appContext)
@@ -355,6 +365,11 @@ object ExportQueueManager {
                             }
                         }
 
+                        SessionLogger.log(
+                            "ExportQueue",
+                            "导出完成 id=${candidate.taskId} mode=${result.exportMode} elapsed=${result.elapsedMs}ms " +
+                                "outSize=${result.outputSizeBytes}B path=${result.displayPath} fallback=${result.fallbackNotice ?: "none"}"
+                        )
                         updateTaskById(candidate.taskId) { item ->
                             item.copy(
                                 status = ExportTaskStatus.COMPLETED,
@@ -365,6 +380,7 @@ object ExportQueueManager {
                             )
                         }
                     } catch (_: CancellationException) {
+                        SessionLogger.log("ExportQueue", "导出取消 id=${candidate.taskId}")
                         updateTaskById(candidate.taskId) { item ->
                             item.copy(
                                 status = ExportTaskStatus.CANCELLED,
@@ -372,6 +388,7 @@ object ExportQueueManager {
                             )
                         }
                     } catch (e: Throwable) {
+                        SessionLogger.logError("ExportQueue", "导出失败 id=${candidate.taskId}: ${e.localizedMessage}", e)
                         updateTaskById(candidate.taskId) { item ->
                             item.copy(
                                 status = ExportTaskStatus.FAILED,

@@ -35,6 +35,7 @@ import androidx.media3.transformer.VideoEncoderSettings
 import com.lossless.videocutter.model.NormalizedCropRect
 import com.lossless.videocutter.model.VideoInfo
 import com.lossless.videocutter.model.VideoSegment
+import com.lossless.videocutter.util.SessionLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
@@ -95,6 +96,12 @@ object CompatibleVideoMerger {
         val effectiveCrop = cropRect?.sanitized()?.takeUnless { it.isFullFrame }
         val spec = computeMergeTargetSpec(segments, sourceInfos, muteAudio, normalizedExtraRot, effectiveCrop)
         val totalDurationMs = segments.sumOf { it.durationMs }.coerceAtLeast(1L)
+        SessionLogger.log(
+            "Transcode",
+            "开始硬件转码: segs=${segments.size}, dur=${totalDurationMs}ms, target=${spec.targetWidth}x${spec.targetHeight}, " +
+                "mime=${spec.videoMimeType}, bitrate=${spec.targetVideoBitrateBps / 1000}kbps, rot=$normalizedExtraRot, " +
+                "hdrToSdr=$hdrToSdr, hasAudio=${spec.hasAnyAudio}, crop=$effectiveCrop"
+        )
 
         val outFile = File(outputPath)
         if (outFile.exists()) {
@@ -148,6 +155,12 @@ object CompatibleVideoMerger {
                                 exportResult: ExportResult
                             ) {
                                 handler.removeCallbacks(pollRunnable)
+                                SessionLogger.log(
+                                    "Transcode",
+                                    "硬件转码完成: out=${exportResult.width}x${exportResult.height}, " +
+                                        "dur=${exportResult.durationMs}ms, size=${exportResult.fileSizeBytes}B, " +
+                                        "frames=${exportResult.videoFrameCount}, encoder=${exportResult.videoEncoderName}"
+                                )
                                 if (finished.compareAndSet(false, true) && cont.isActive) {
                                     onProgress(1f, segments.size, segments.size)
                                     cont.resume(Unit)
@@ -160,6 +173,11 @@ object CompatibleVideoMerger {
                                 exportException: ExportException
                             ) {
                                 handler.removeCallbacks(pollRunnable)
+                                SessionLogger.logError(
+                                    "Transcode",
+                                    "硬件转码失败: code=${exportException.errorCodeName}, msg=${exportException.localizedMessage}",
+                                    exportException
+                                )
                                 runCatching {
                                     if (outFile.exists()) outFile.delete()
                                 }
