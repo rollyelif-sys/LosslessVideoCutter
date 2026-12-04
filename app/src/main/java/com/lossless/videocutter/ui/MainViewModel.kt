@@ -538,7 +538,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     SessionLogger.log(
                         "Import",
                         "源#${idx + 1} name=${src.displayName} res=${src.width}x${src.height}(eff=${src.effectiveWidth}x${src.effectiveHeight},rot=${src.rotationDegrees}) " +
-                            "dur=${src.durationMs}ms v=${src.videoMime} a=${src.audioMime} br=${src.averageBitrateBps / 1000}kbps size=${src.fileSizeBytes}B"
+                            "dur=${src.durationMs}ms v=${src.videoMime}(csd=${src.videoCsdHash ?: "none"}) " +
+                            "a=${src.audioMime}(${src.audioSampleRate}Hz/${src.audioChannelCount}ch/csd=${src.audioCsdHash ?: "none"}) " +
+                            "br=${src.averageBitrateBps / 1000}kbps size=${src.fileSizeBytes}B"
                     )
                 }
                 SessionLogger.log("Import", "初始导出模式=$mode, 初始片段数=${newSegments.size}, 总时长=${totalDurMs}ms")

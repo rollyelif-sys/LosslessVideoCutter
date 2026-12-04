@@ -418,8 +418,8 @@ object MediaStoreExporter {
         var actualMode = initialMode
 
         try {
-            if (initialMode == ExportMode.COMPATIBLE_TRANSCODE) {
-                // 路径 B：异规格硬件转码合并（先写内部 cacheDir 独立临时文件，完成后 4MB 缓冲区顺序拷贝到 MediaStore）
+            if (initialMode != ExportMode.LOSSLESS_DIRECT) {
+                // 路径 B：异规格/异参数/画面裁剪硬件转码合并（先写内部 cacheDir 独立临时文件，完成后 4MB 缓冲区顺序拷贝到 MediaStore）
                 if (tempCacheFile.exists()) runCatching { tempCacheFile.delete() }
                 CompatibleVideoMerger.mergeWithHardwareTranscode(
                     context = context,
@@ -641,7 +641,7 @@ object MediaStoreExporter {
         var actualMode = initialMode
 
         try {
-            if (initialMode == ExportMode.COMPATIBLE_TRANSCODE) {
+            if (initialMode != ExportMode.LOSSLESS_DIRECT) {
                 CompatibleVideoMerger.mergeWithHardwareTranscode(
                     context = context,
                     outputPath = outputFile.absolutePath,

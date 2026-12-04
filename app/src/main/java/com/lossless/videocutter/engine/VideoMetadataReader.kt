@@ -124,6 +124,8 @@ object VideoMetadataReader {
         var audioMime: String? = null
         var audioSampleRate = 0
         var audioChannelCount = 0
+        var videoCsdHash: String? = null
+        var audioCsdHash: String? = null
 
         val extractor = MediaExtractor()
         try {
@@ -133,6 +135,7 @@ object VideoMetadataReader {
                 if (primary != null) {
                     val vFormat = primary.second
                     videoMime = vFormat.getString(MediaFormat.KEY_MIME)
+                    videoCsdHash = computeCsdHash(vFormat)
                     val (dispW, dispH) = extractDisplayResolution(vFormat)
                     // 若 MediaMetadataRetriever 给出了标准显示宽高（如 1920x1080），而 MediaFormat 是未写 crop 的 1088 宏块高度，优先采用实际显示宽高
                     if (dispW > 0 && dispH > 0) {
@@ -158,6 +161,7 @@ object VideoMetadataReader {
                     val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
                     if (mime.startsWith("audio/")) {
                         audioMime = mime
+                        audioCsdHash = computeCsdHash(format)
                         if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             audioSampleRate = runCatching { format.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(0)
                         }
@@ -190,7 +194,9 @@ object VideoMetadataReader {
             videoMime = videoMime,
             audioMime = audioMime,
             audioSampleRate = audioSampleRate,
-            audioChannelCount = audioChannelCount
+            audioChannelCount = audioChannelCount,
+            videoCsdHash = videoCsdHash,
+            audioCsdHash = audioCsdHash
         )
     }
 
@@ -298,7 +304,6 @@ object VideoMetadataReader {
     fun evaluateExportModeForInfos(activeInfos: List<VideoInfo>): ExportMode {
         if (activeInfos.size <= 1) return ExportMode.LOSSLESS_DIRECT
         val base = activeInfos.first()
-        var hasAudioMismatch = false
 
         for (i in 1 until activeInfos.size) {
             val cand = activeInfos[i]
@@ -306,27 +311,57 @@ object VideoMetadataReader {
             val rotationMatch = normalizeRotation(base.rotationDegrees) == normalizeRotation(cand.rotationDegrees)
             val widthMatch = isDimensionMatch(base.effectiveWidth, cand.effectiveWidth)
             val heightMatch = isDimensionMatch(base.effectiveHeight, cand.effectiveHeight)
+            // 多源 MP4 单轨无损合并要求 SPS/PPS/VPS (csd-0/1/2) 完全一致，否则切到第二段必然解码失败黑屏卡死
+            val videoCsdMatch = base.videoCsdHash != null && base.videoCsdHash == cand.videoCsdHash
 
-            if (!videoMimeMatch || !rotationMatch || !widthMatch || !heightMatch) {
+            if (!videoMimeMatch || !rotationMatch || !widthMatch || !heightMatch || !videoCsdMatch) {
                 return ExportMode.COMPATIBLE_TRANSCODE
             }
 
             val baseHasAudio = !base.audioMime.isNullOrBlank()
             val candHasAudio = !cand.audioMime.isNullOrBlank()
-            val audioSame = base.audioMime.orEmpty() == cand.audioMime.orEmpty() &&
-                (!baseHasAudio || !candHasAudio ||
-                    (base.audioSampleRate == cand.audioSampleRate &&
-                        base.audioChannelCount == cand.audioChannelCount))
+            val audioSame = baseHasAudio == candHasAudio &&
+                base.audioMime.orEmpty() == cand.audioMime.orEmpty() &&
+                (!baseHasAudio || (
+                    base.audioSampleRate == cand.audioSampleRate &&
+                        base.audioChannelCount == cand.audioChannelCount &&
+                        (base.audioCsdHash == null || cand.audioCsdHash == null || base.audioCsdHash == cand.audioCsdHash)
+                    ))
+            // 音频参数或 AAC AudioSpecificConfig 不一致时同样走硬件兼容转码统一音频，防止播完首段后音轨卡死
             if (!audioSame) {
-                hasAudioMismatch = true
+                return ExportMode.COMPATIBLE_TRANSCODE
             }
         }
 
-        return if (hasAudioMismatch) {
-            ExportMode.LOSSLESS_VIDEO_AUDIO_UNIFIED
-        } else {
-            ExportMode.LOSSLESS_DIRECT
-        }
+        return ExportMode.LOSSLESS_DIRECT
+    }
+
+    private fun computeCsdHash(format: MediaFormat): String? {
+        return runCatching {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            var hasAny = false
+            for (key in arrayOf("csd-0", "csd-1", "csd-2")) {
+                if (!format.containsKey(key)) continue
+                val buf = format.getByteBuffer(key) ?: continue
+                val dup = buf.duplicate()
+                val remaining = dup.remaining()
+                if (remaining <= 0) continue
+                val bytes = ByteArray(remaining)
+                dup.get(bytes)
+                md.update(key.toByteArray(Charsets.US_ASCII))
+                md.update(bytes)
+                hasAny = true
+            }
+            if (!hasAny) return@runCatching null
+            val digest = md.digest()
+            val sb = StringBuilder(16)
+            for (i in 0 until 8) {
+                val v = digest[i].toInt() and 0xFF
+                if (v < 16) sb.append('0')
+                sb.append(v.toString(16))
+            }
+            sb.toString()
+        }.getOrNull()
     }
 
     /**
